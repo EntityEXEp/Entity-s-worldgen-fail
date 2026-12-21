@@ -2,6 +2,7 @@ package com.entityexep.entitys_worldgen.worldgen.biome;
 
 import com.entityexep.entitys_worldgen.core.biome.BiomeId;
 import com.entityexep.entitys_worldgen.core.macro.MacroSample;
+import com.entityexep.entitys_worldgen.core.macro.MacroTerrainSampler;
 import com.entityexep.entitys_worldgen.core.sampler.WorldTerrainSampler;
 import com.mojang.serialization.MapCodec;
 import com.mojang.serialization.codecs.RecordCodecBuilder;
@@ -33,6 +34,10 @@ public final class EwgBiomeSource extends BiomeSource {
             Biome.CODEC.fieldOf("glacial_peaks").forGetter(s -> s.glacialPeaks),
             Biome.CODEC.fieldOf("prismatic_crystal_hollow").forGetter(s -> s.prismaticCrystalHollow)
     ).apply(instance, EwgBiomeSource::new));
+
+    // Tiny (~600 byte) per-thread scratch workspace eliminates thousands of GC allocations per chunk.
+    private static final ThreadLocal<MacroTerrainSampler.Scratch> MACRO_SCRATCH =
+            ThreadLocal.withInitial(MacroTerrainSampler.Scratch::new);
 
     private final Holder<Biome> oceanTrench;
     private final Holder<Biome> deepOcean;
@@ -112,7 +117,7 @@ public final class EwgBiomeSource extends BiomeSource {
         }
         int blockX = QuartPos.toBlock(quartX);
         int blockZ = QuartPos.toBlock(quartZ);
-        MacroSample sample = active.sampleMacro(blockX, blockZ);
+        MacroSample sample = active.sampleMacro(blockX, blockZ, MACRO_SCRATCH.get());
         return resolveHolder(sample.biome());
     }
 

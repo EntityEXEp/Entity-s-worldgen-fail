@@ -7,16 +7,18 @@ import java.util.Arrays;
 
 /**
  * Primitive, allocation-lean continental hydrology solver implementing:
- * - Binary min-heap Priority-Flood with hash-rotated neighbor scans (breaks 45-degree bias)
+ * - Binary min-heap Priority-Flood with distance-weighted epsilon and hash-rotated neighbor scans
  * - Hybrid Depression Breaching vs deep highland lakes (Lindsay 2016: breaches pits < 18 blocks)
+ * - Post-breach re-flood so receiver trees and floodOrder stay strictly consistent with carved terrain
  * - Moisture-weighted flow accumulation (reverse topological pass)
  * - Stream Power Law incision and rock-hardness thermal relaxation
- * - Waterfall (knickpoint) detection and smoothed downstream current vectors (vx, vz)
+ * - Waterfall (knickpoint) detection and symmetric smoothed downstream current vectors (vx, vz)
  */
 public final class HydrologySolver {
 
     private static final int[] DX = {-1, 1, 0, 0, -1, 1, -1, 1};
     private static final int[] DZ = {0, 0, -1, 1, -1, -1, 1, 1};
+    private static final float DIAGONAL_DIST = 1.4142135f;
     private static final float FLOOD_EPSILON = 0.002f;
     // Higher lake threshold turns shallow valley blockages into scenic breached canyons
     // while keeping deep alpine/basin depressions as genuine highland lakes.
@@ -106,7 +108,11 @@ public final class HydrologySolver {
         }
 
         runPriorityFlood(buf, size, sea);
-        classifyLakesAndBreachShallowPits(buf, size, sea);
+        boolean anyBreached = classifyLakesAndBreachShallowPits(buf, size, sea);
+        if (anyBreached) {
+            // Re-run flood after breaching so receiver[] and floodOrder[] match the carved channels.
+            runPriorityFlood(buf, size, sea);
+        }
         accumulateFlux(buf, sea);
 
         float riverThreshold = computeRiverThreshold(config);
@@ -196,7 +202,7 @@ public final class HydrologySolver {
 
             int ux = u % size;
             int uz = u / size;
-            // Deterministic hash rotation breaks rigid 45-degree diagonal scan bias without altering height.
+            // Deterministic hash rotation breaks rigid scan bias without altering height.
             int startDir = (int) (SeededHash.hash2D(ux, uz, NEIGHBOR_ORDER_SALT) & 7L);
             for (int k = 0; k < 8; k++) {
                 int d = (startDir + k) & 7;
@@ -211,7 +217,9 @@ public final class HydrologySolver {
                 }
                 buf.closed[v] = 1;
                 buf.receiver[v] = u;
-                float minSurface = fillElev + FLOOD_EPSILON;
+                // Weight epsilon by Euclidean step distance so diagonals do not get a sqrt(2) slope advantage.
+                float stepCost = d >= 4 ? DIAGONAL_DIST : 1.0f;
+                float minSurface = fillElev + FLOOD_EPSILON * stepCost;
                 float ws = Math.max(buf.height[v], minSurface);
                 buf.waterSurface[v] = ws;
                 heapSize = heapPush(buf.heapIndex, buf.heapValue, heapSize, v, ws);
@@ -219,10 +227,11 @@ public final class HydrologySolver {
         }
     }
 
-    private static void classifyLakesAndBreachShallowPits(WorkBuffers buf, int size, float sea) {
+    private static boolean classifyLakesAndBreachShallowPits(WorkBuffers buf, int size, float sea) {
         Arrays.fill(buf.isLake, (byte) 0);
         Arrays.fill(buf.compId, 0);
         int nextComp = 1;
+        boolean anyBreached = false;
 
         for (int i = 0; i < buf.cellCount; i++) {
             if (buf.compId[i] != 0 || buf.height[i] < sea) {
@@ -272,16 +281,20 @@ public final class HydrologySolver {
                 }
             } else {
                 for (int k = 0; k < tail; k++) {
-                    breachAlongPath(buf, buf.bfsQueue[k], sea);
+                    if (breachAlongPath(buf, buf.bfsQueue[k], sea)) {
+                        anyBreached = true;
+                    }
                 }
             }
         }
+        return anyBreached;
     }
 
-    private static void breachAlongPath(WorkBuffers buf, int startCell, float sea) {
+    private static boolean breachAlongPath(WorkBuffers buf, int startCell, float sea) {
         float target = Math.max(sea + 0.05f, buf.height[startCell]);
         int curr = buf.receiver[startCell];
         int steps = 0;
+        boolean breached = false;
         while (curr >= 0 && steps < 32) {
             if (buf.height[curr] < sea || buf.isLake[curr] != 0 || buf.height[curr] <= target) {
                 break;
@@ -291,10 +304,12 @@ public final class HydrologySolver {
             if (carved < buf.height[curr]) {
                 buf.height[curr] = carved;
                 buf.waterSurface[curr] = Math.min(buf.waterSurface[curr], carved + FLOOD_EPSILON);
+                breached = true;
             }
             curr = buf.receiver[curr];
             steps++;
         }
+        return breached;
     }
 
     private static void accumulateFlux(WorkBuffers buf, float sea) {
@@ -346,31 +361,45 @@ public final class HydrologySolver {
                 if (len > 1e-4f) {
                     buf.dirX[u] = vx / len;
                     buf.dirZ[u] = vz / len;
+                } else {
+                    buf.dirX[u] = 0.0f;
+                    buf.dirZ[u] = 0.0f;
                 }
+            } else {
+                buf.dirX[u] = 0.0f;
+                buf.dirZ[u] = 0.0f;
             }
         }
 
+        // Reuse dead buf.moisture as smoothed dirZ buffer (never read after accumulateFlux)
+        // so both dirX and dirZ smoothing are strictly symmetric and order-independent.
+        float[] smoothX = buf.deltaScratch;
+        float[] smoothZ = buf.moisture;
         for (int i = 0; i < buf.cellCount; i++) {
             if (buf.waterKind[i] != HydroTileData.WATER_RIVER && buf.waterKind[i] != HydroTileData.WATER_WATERFALL) {
                 continue;
             }
             int v = buf.receiver[i];
             if (v < 0) {
+                smoothX[i] = buf.dirX[i];
+                smoothZ[i] = buf.dirZ[i];
                 continue;
             }
             float bx = buf.dirX[i] * 0.65f + buf.dirX[v] * 0.35f;
             float bz = buf.dirZ[i] * 0.65f + buf.dirZ[v] * 0.35f;
             float len = (float) Math.sqrt(bx * bx + bz * bz);
             if (len > 1e-4f) {
-                buf.deltaScratch[i] = bx / len;
-                buf.dirZ[i] = bz / len;
+                smoothX[i] = bx / len;
+                smoothZ[i] = bz / len;
             } else {
-                buf.deltaScratch[i] = buf.dirX[i];
+                smoothX[i] = buf.dirX[i];
+                smoothZ[i] = buf.dirZ[i];
             }
         }
         for (int i = 0; i < buf.cellCount; i++) {
             if (buf.waterKind[i] == HydroTileData.WATER_RIVER || buf.waterKind[i] == HydroTileData.WATER_WATERFALL) {
-                buf.dirX[i] = buf.deltaScratch[i];
+                buf.dirX[i] = smoothX[i];
+                buf.dirZ[i] = smoothZ[i];
             }
         }
     }

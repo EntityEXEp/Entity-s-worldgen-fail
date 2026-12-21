@@ -50,7 +50,7 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Custom CPU-driven ChunkGenerator backed by the pure Java 21 :core engine.
  * Uses symmetric floating-point central-difference slopes + organic patch noise
- * to eliminate checkerboard/zebra artifacts on snow, karst, and cliff walls.
+ * and caches the 16x16 interior inside buildSurface to avoid duplicate column sampling.
  */
 public final class EwgChunkGenerator extends ChunkGenerator {
 
@@ -307,34 +307,77 @@ public final class EwgChunkGenerator extends ChunkGenerator {
         WorldTerrainSampler.Scratch scratch = new WorldTerrainSampler.Scratch();
         SurfaceColumn col = new SurfaceColumn();
 
-        // 18x18 continuous float heights for symmetric central-difference slopes (zero rounding chatter!).
+        // Sample the 16x16 chunk interior ONCE, plus only the 68-cell border ring for central-difference slopes.
         float[] heightsF = new float[18 * 18];
+        int[] surfaceYs = new int[256];
+        int[] waterYs = new int[256];
+        float[] waterSurfaces = new float[256];
+        float[] flowFluxes = new float[256];
+        float[] continentalness = new float[256];
+        byte[] waterKinds = new byte[256];
+        RockProvince[] provinces = new RockProvince[256];
+        BiomeId[] biomes = new BiomeId[256];
+
+        for (int lz = 0; lz < 16; lz++) {
+            int wz = chunkMinZ + lz;
+            int hRow = (lz + 1) * 18;
+            int cRow = lz << 4;
+            for (int lx = 0; lx < 16; lx++) {
+                int wx = chunkMinX + lx;
+                active.sampleColumn(wx, wz, scratch, col);
+
+                int idx = cRow + lx;
+                heightsF[hRow + lx + 1] = col.surfaceHeight;
+                surfaceYs[idx] = Math.clamp(col.surfaceBlockY(), minY + 1, maxY - 1);
+                waterYs[idx] = col.waterBlockY();
+                waterSurfaces[idx] = col.waterSurface;
+                flowFluxes[idx] = col.flowFlux;
+                continentalness[idx] = col.continentalness;
+                waterKinds[idx] = col.waterKind;
+                provinces[idx] = col.rockProvince;
+                biomes[idx] = col.biome;
+            }
+        }
+
         for (int gz = 0; gz < 18; gz++) {
             int wz = chunkMinZ + gz - 1;
-            int row = gz * 18;
-            for (int gx = 0; gx < 18; gx++) {
-                heightsF[row + gx] = active.sampleSurfaceHeightFloat(chunkMinX + gx - 1, wz, scratch, col);
+            int hRow = gz * 18;
+            if (gz == 0 || gz == 17) {
+                for (int gx = 0; gx < 18; gx++) {
+                    heightsF[hRow + gx] = active.sampleSurfaceHeightFloat(chunkMinX + gx - 1, wz, scratch, col);
+                }
+            } else {
+                heightsF[hRow] = active.sampleSurfaceHeightFloat(chunkMinX - 1, wz, scratch, col);
+                heightsF[hRow + 17] = active.sampleSurfaceHeightFloat(chunkMinX + 16, wz, scratch, col);
             }
         }
 
         for (int lz = 0; lz < 16; lz++) {
             int wz = chunkMinZ + lz;
-            int row = (lz + 1) * 18;
+            int hRow = (lz + 1) * 18;
+            int cRow = lz << 4;
             for (int lx = 0; lx < 16; lx++) {
                 int wx = chunkMinX + lx;
-                active.sampleColumn(wx, wz, scratch, col);
+                int idx = cRow + lx;
 
-                int surfaceY = Math.clamp(col.surfaceBlockY(), minY + 1, maxY - 1);
-                float dx = (heightsF[row + lx + 2] - heightsF[row + lx]) * 0.5f;
-                float dz = (heightsF[row + 18 + lx + 1] - heightsF[row - 18 + lx + 1]) * 0.5f;
+                int surfaceY = surfaceYs[idx];
+                float dx = (heightsF[hRow + lx + 2] - heightsF[hRow + lx]) * 0.5f;
+                float dz = (heightsF[hRow + 18 + lx + 1] - heightsF[hRow - 18 + lx + 1]) * 0.5f;
                 float slope = (float) Math.sqrt(dx * dx + dz * dz);
 
-                boolean submerged = col.waterBlockY() > surfaceY || surfaceY < sea;
-                boolean nearRiver = col.waterKind == HydroTileData.WATER_RIVER
-                        || col.waterKind == HydroTileData.WATER_WATERFALL
-                        || col.flowFlux > 0.5f;
+                byte waterKind = waterKinds[idx];
+                boolean submerged = waterYs[idx] > surfaceY || surfaceY < sea;
+                boolean nearRiver = waterKind == HydroTileData.WATER_RIVER
+                        || waterKind == HydroTileData.WATER_WATERFALL
+                        || flowFluxes[idx] > 0.5f;
                 float strataNoise = (float) SimplexNoise.sample2D(wx * 0.018, wz * 0.018, seed ^ STRATA_SALT);
                 float patchNoise = (float) SimplexNoise.sample2D(wx * 0.045, wz * 0.045, seed ^ PATCH_SALT);
+
+                col.waterSurface = waterSurfaces[idx];
+                col.continentalness = continentalness[idx];
+                col.waterKind = waterKind;
+                col.rockProvince = provinces[idx];
+                col.biome = biomes[idx];
 
                 paintColumnSurface(chunk, lx, lz, wx, wz, minY, surfaceY, sea, slope,
                         submerged, nearRiver, strataNoise, patchNoise, col, seed);
@@ -418,7 +461,7 @@ public final class EwgChunkGenerator extends ChunkGenerator {
             float patchNoise,
             int strataShift
     ) {
-        // Broad organic snow blankets & thick glacial walls — zero 1-block checkerboard!
+        // Broad organic snow blankets & thick glacial walls — zero 1-block checkerboard.
         if (slope < 1.35f + patchNoise * 0.30f) {
             setBlockUnchecked(chunk, lx, surfaceY, lz, SNOW_BLOCK);
             fillDepth(chunk, lx, lz, surfaceY - 1, minY, 3, PACKED_ICE);

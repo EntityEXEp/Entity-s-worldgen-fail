@@ -15,17 +15,22 @@ import com.entityexep.entitys_worldgen.core.tile.TileKey;
 
 /**
  * Thread-safe 1:1 block-resolution terrain facade combining:
- * - A 4-slot caller-local tile cache inside {@link Scratch}
+ * - A 4-slot caller-local tile cache and reusable river accumulator inside {@link Scratch}
  * - Exact macro terrain, broad piedmont mountains, and mega-landmarks
  * - Cross-tile seamlessly interpolated Stream Power / thermal erosion deltas
- * - Organic 4-neighbor lakes and truly vanilla-like flat rivers:
- *   * Lowland/valley rivers snap cleanly to a single glass-flat seaLevel (y = 63)
- *     carved smoothly into gentle banks -> zero diagonal staircases, zero water walls, zero beach dams
- *   * Highland mountain streams stay narrow inside carved rock notches
+ * - Organic 4-neighbor lakes and clip-free continuous river channels:
+ *   * 5x5 cell search radius (step=16) strictly covers max halfWidth(12.5) + bankWidth(7.5) + wiggle(2.5) < 24
+ *   * Smooth lowland-to-highland width, depth, and meander transitions without forced hillside drops
+ *   * Smooth ocean-mouth bed fade down to sea - 8 blocks
  */
 public final class WorldTerrainSampler {
 
-    private static final float LOWLAND_FLAT_BAND = 22.0f;
+    private static final int RIVER_SEARCH_RADIUS = 2;
+    private static final float MAX_LOWLAND_HALF_WIDTH = 12.5f;
+    private static final float MAX_BANK_WIDTH = 7.5f;
+    private static final float MAX_MEANDER_AMP = 2.5f;
+    private static final float OCEAN_MOUTH_FADE_DEPTH = 8.0f;
+    private static final float LOW_WATER_SNAP_MARGIN = 1.5f;
 
     private final long worldSeed;
     private final WorldPresetConfig config;
@@ -82,6 +87,7 @@ public final class WorldTerrainSampler {
 
     public static final class Scratch {
         final MacroTerrainSampler.Scratch macro = new MacroTerrainSampler.Scratch();
+        final RiverBlend riverBlend = new RiverBlend();
         final long[] tileKeys = {Long.MIN_VALUE, Long.MIN_VALUE, Long.MIN_VALUE, Long.MIN_VALUE};
         final HydroTileData[] tiles = new HydroTileData[4];
         int nextEvictSlot;
@@ -104,15 +110,38 @@ public final class WorldTerrainSampler {
 
     private static final class RiverBlend {
         boolean found;
-        float smoothNormDist = Float.MAX_VALUE;
-        float bestNormDist = Float.MAX_VALUE;
+        boolean meanderReady;
+        float meanderRaw;
+        float smoothEdgeDist;
+        float bestEdgeDist;
+        float bestHalfWidth;
+        float bestWaterY;
         float weightSum;
         float weightedDepth;
         float weightedFlux;
+        float weightedLowlandT;
+        float weightedBankWidth;
         float weightedDirX;
         float weightedDirZ;
-        float bestWaterY;
-        byte dominantKind = HydroTileData.WATER_DRY;
+        byte dominantKind;
+
+        void reset() {
+            this.found = false;
+            this.meanderReady = false;
+            this.meanderRaw = 0.0f;
+            this.smoothEdgeDist = Float.MAX_VALUE;
+            this.bestEdgeDist = Float.MAX_VALUE;
+            this.bestHalfWidth = 2.0f;
+            this.bestWaterY = 0.0f;
+            this.weightSum = 0.0f;
+            this.weightedDepth = 0.0f;
+            this.weightedFlux = 0.0f;
+            this.weightedLowlandT = 0.0f;
+            this.weightedBankWidth = 4.0f;
+            this.weightedDirX = 0.0f;
+            this.weightedDirZ = 0.0f;
+            this.dominantKind = HydroTileData.WATER_DRY;
+        }
     }
 
     public void sampleColumn(int blockX, int blockZ, Scratch scratch, SurfaceColumn out) {
@@ -170,6 +199,10 @@ public final class WorldTerrainSampler {
 
     public MacroSample sampleMacro(int blockX, int blockZ) {
         return macroSampler.sample(blockX, blockZ);
+    }
+
+    public MacroSample sampleMacro(int blockX, int blockZ, MacroTerrainSampler.Scratch scratch) {
+        return macroSampler.sample(blockX, blockZ, scratch);
     }
 
     private float sampleErosionDeltaBilinear(int blockX, int blockZ, Scratch scratch) {
@@ -230,56 +263,68 @@ public final class WorldTerrainSampler {
     }
 
     private void applyVanillaLikeRiverChannel(int blockX, int blockZ, float sea, Scratch scratch, SurfaceColumn out) {
-        if (out.baseHeight < sea) {
+        if (out.baseHeight < sea - OCEAN_MOUTH_FADE_DEPTH) {
             return;
         }
 
         int centerCellX = Math.round((float) blockX / step);
         int centerCellZ = Math.round((float) blockZ / step);
-        float meanderRaw = (float) SimplexNoise.fbm2D(blockX, blockZ, seedMeander, specMeander);
-        RiverBlend blend = new RiverBlend();
+        RiverBlend blend = scratch.riverBlend;
+        blend.reset();
 
-        for (int dz = -1; dz <= 1; dz++) {
-            for (int dx = -1; dx <= 1; dx++) {
-                accumulateRiverCell(centerCellX + dx, centerCellZ + dz, blockX, blockZ, sea, meanderRaw, scratch, blend);
+        for (int dz = -RIVER_SEARCH_RADIUS; dz <= RIVER_SEARCH_RADIUS; dz++) {
+            for (int dx = -RIVER_SEARCH_RADIUS; dx <= RIVER_SEARCH_RADIUS; dx++) {
+                accumulateRiverCell(centerCellX + dx, centerCellZ + dz, blockX, blockZ, sea, scratch, blend);
             }
         }
 
-        if (!blend.found || blend.weightSum <= 1e-5f || blend.smoothNormDist >= 3.4f) {
+        if (!blend.found || blend.weightSum <= 1e-5f) {
             return;
         }
 
         float invW = 1.0f / blend.weightSum;
+        float bankWidth = blend.weightedBankWidth * invW;
+        float edgeDist = blend.smoothEdgeDist;
+        if (edgeDist >= bankWidth) {
+            return;
+        }
+
         float baseDepth = blend.weightedDepth * invW;
         float flux = blend.weightedFlux * invW;
+        float lowlandT = blend.weightedLowlandT * invW;
 
-        // Lowland & coastal valleys share ONE exact flat water level (seaLevel = 63) so vanilla
-        // water renders glass-smooth across the entire width and merges cleanly into the ocean.
-        boolean isLowlandRiver = blend.bestWaterY <= sea + LOWLAND_FLAT_BAND || out.baseHeight <= sea + 16.0f;
-        float waterY = isLowlandRiver ? sea : (float) Math.floor(blend.bestWaterY);
-        float effectiveDepth = isLowlandRiver ? Math.max(1.8f, baseDepth) : 1.1f;
+        // Snap only near actual sea level so hillside streams follow their slope without canyon drops.
+        boolean nearSea = blend.bestWaterY <= sea + LOW_WATER_SNAP_MARGIN;
+        float waterY = nearSea ? sea : (float) Math.floor(blend.bestWaterY);
+        float highlandDepth = Math.min(1.6f, Math.max(1.0f, baseDepth * 0.55f));
+        float effectiveDepth = SeededHash.lerp(highlandDepth, Math.max(1.8f, baseDepth), lowlandT);
+        float mouthFade = (float) SeededHash.smoothstep(sea - OCEAN_MOUTH_FADE_DEPTH, sea, out.baseHeight);
 
-        float normDist = blend.smoothNormDist;
-        if (normDist < 1.0f) {
-            float profile = 1.0f - normDist * normDist;
-            float bedTarget = waterY - Math.max(1.0f, effectiveDepth * (0.35f + 0.65f * profile));
-            out.surfaceHeight = Math.min(out.surfaceHeight, bedTarget);
-            out.waterSurface = Math.max(out.waterSurface, waterY);
-            out.riverDepth = Math.max(0.0f, out.waterSurface - out.surfaceHeight);
-            out.flowFlux = flux;
-            float dirLen = (float) Math.sqrt(blend.weightedDirX * blend.weightedDirX + blend.weightedDirZ * blend.weightedDirZ);
-            if (dirLen > 1e-4f) {
-                out.flowDirX = blend.weightedDirX / dirLen;
-                out.flowDirZ = blend.weightedDirZ / dirLen;
+        if (edgeDist < 0.0f) {
+            float u = SeededHash.clamp01(-edgeDist / Math.max(0.5f, blend.bestHalfWidth));
+            float profile = u * (2.0f - u);
+            float bedTarget = waterY - Math.max(1.0f, effectiveDepth * (0.30f + 0.70f * profile));
+            float carvedBed = SeededHash.lerp(out.surfaceHeight, Math.min(out.surfaceHeight, bedTarget), mouthFade);
+            out.surfaceHeight = Math.min(out.surfaceHeight, carvedBed);
+
+            if (out.baseHeight >= sea) {
+                out.waterSurface = Math.max(out.waterSurface, waterY);
+                out.riverDepth = Math.max(0.0f, out.waterSurface - out.surfaceHeight);
+                out.flowFlux = flux;
+                float dirLen = (float) Math.sqrt(blend.weightedDirX * blend.weightedDirX + blend.weightedDirZ * blend.weightedDirZ);
+                if (dirLen > 1e-4f) {
+                    out.flowDirX = blend.weightedDirX / dirLen;
+                    out.flowDirZ = blend.weightedDirZ / dirLen;
+                }
+                out.waterKind = nearSea ? HydroTileData.WATER_RIVER : blend.dominantKind;
             }
-            out.waterKind = isLowlandRiver ? HydroTileData.WATER_RIVER : blend.dominantKind;
-        } else {
+        } else if (out.baseHeight >= sea) {
             // Smooth continuous valley bank tapering down into the river rim (no square walls or beach dams).
-            double bankT = SeededHash.smootherstep(1.0, 3.4, normDist);
+            double bankT = SeededHash.smootherstep(0.0, bankWidth, edgeDist);
             float rimY = waterY + 0.55f;
             float carved = (float) SeededHash.lerp(rimY, out.surfaceHeight, bankT);
             out.surfaceHeight = Math.min(out.surfaceHeight, carved);
-            if (normDist < 1.35f) {
+            if (edgeDist < 1.8f) {
                 out.flowFlux = Math.max(out.flowFlux, 1.0f);
             }
         }
@@ -292,7 +337,6 @@ public final class WorldTerrainSampler {
             int blockX,
             int blockZ,
             float sea,
-            float meanderRaw,
             Scratch scratch,
             RiverBlend blend
     ) {
@@ -310,10 +354,11 @@ public final class WorldTerrainSampler {
         }
 
         float ws0 = tile.waterSurface[idx];
-        boolean lowland = ws0 <= sea + LOWLAND_FLAT_BAND;
-        float halfWidth = lowland
-                ? Math.max(2.6f, width * 0.55f)
-                : Math.clamp(width * 0.30f, 1.6f, 2.6f);
+        float lowlandT = (float) SeededHash.smootherstep(sea + 32.0, sea + 8.0, ws0);
+        float lowlandHalf = Math.clamp(width * 0.50f, 2.5f, MAX_LOWLAND_HALF_WIDTH);
+        float highlandHalf = Math.clamp(width * 0.28f, 1.5f, 2.8f);
+        float halfWidth = SeededHash.lerp(highlandHalf, lowlandHalf, lowlandT);
+        float bankWidth = Math.clamp(halfWidth * 0.85f, 3.5f, MAX_BANK_WIDTH);
 
         float vx = tile.flowDirX[idx];
         float vz = tile.flowDirZ[idx];
@@ -328,35 +373,51 @@ public final class WorldTerrainSampler {
 
         float projX = startX + segDx * t;
         float projZ = startZ + segDz * t;
-        if (lowland && width >= 6.0f) {
-            float wiggle = meanderRaw * Math.min(3.0f, width * 0.16f);
+
+        float meanderScale = Math.min(MAX_MEANDER_AMP, width * 0.14f)
+                * lowlandT
+                * (float) SeededHash.smoothstep(3.5, 8.0, width);
+        if (meanderScale > 0.05f) {
+            if (!blend.meanderReady) {
+                blend.meanderRaw = (float) SimplexNoise.fbm2D(blockX, blockZ, seedMeander, specMeander);
+                blend.meanderReady = true;
+            }
+            float wiggle = blend.meanderRaw * meanderScale;
             projX += -vz * wiggle;
             projZ += vx * wiggle;
         }
 
         float ox = blockX - projX;
         float oz = blockZ - projZ;
-        float normDist = (float) Math.sqrt(ox * ox + oz * oz) / halfWidth;
-        if (normDist >= 3.6f) {
+        float maxReach = halfWidth + bankWidth + 0.5f;
+        float distSq = ox * ox + oz * oz;
+        if (distSq >= maxReach * maxReach) {
             return;
         }
 
-        blend.smoothNormDist = blend.found
-                ? smoothMin(blend.smoothNormDist, normDist, 0.45f)
-                : normDist;
+        float dist = (float) Math.sqrt(distSq);
+        float edgeDist = dist - halfWidth;
+
+        blend.smoothEdgeDist = blend.found
+                ? smoothMin(blend.smoothEdgeDist, edgeDist, 1.2f)
+                : edgeDist;
         blend.found = true;
 
-        float w = (float) Math.exp(-1.8 * normDist * normDist);
+        float normDist = dist / Math.max(0.5f, halfWidth);
+        float w = (float) Math.exp(-1.5 * normDist * normDist);
         blend.weightSum += w;
         blend.weightedDepth += w * HydrologySolver.channelDepthBlocks(flux, riverThreshold);
         blend.weightedFlux += w * flux;
+        blend.weightedLowlandT += w * lowlandT;
+        blend.weightedBankWidth += w * bankWidth;
         blend.weightedDirX += w * vx;
         blend.weightedDirZ += w * vz;
 
-        // Track ONLY the single closest centerline waterY (no cross-width Gaussian mixing of differing elevations!).
-        if (normDist < blend.bestNormDist) {
-            blend.bestNormDist = normDist;
-            blend.bestWaterY = lowland ? sea : Math.max(sea, ws0);
+        // Track ONLY the single closest centerline waterY (no cross-width mixing of differing elevations).
+        if (edgeDist < blend.bestEdgeDist) {
+            blend.bestEdgeDist = edgeDist;
+            blend.bestHalfWidth = halfWidth;
+            blend.bestWaterY = Math.max(sea, ws0);
             blend.dominantKind = kind;
         }
     }

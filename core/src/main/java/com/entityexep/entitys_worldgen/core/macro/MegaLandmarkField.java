@@ -10,6 +10,7 @@ import com.entityexep.entitys_worldgen.core.math.SimplexNoise.FractalSpec;
  * - Continental titan peaks (pyramidal alpine giants rising toward the world ceiling)
  * - Giant shield volcanoes with organic escarpments and summit calderas
  * - Abyssal ocean mega-trenches (Mariana-class deep marine chasms in open oceans)
+ * All elevation and coast thresholds use smoothstep gates to eliminate sheer cutoff cliffs.
  */
 public final class MegaLandmarkField {
 
@@ -66,6 +67,7 @@ public final class MegaLandmarkField {
         double pz = worldZ / CELL_SIZE_BLOCKS;
         int ix = SeededHash.fastFloor(px);
         int iz = SeededHash.fastFloor(pz);
+        double sea = range.seaLevel();
 
         double bestLift = 0.0;
         double bestDrop = 0.0;
@@ -92,19 +94,20 @@ public final class MegaLandmarkField {
                 }
 
                 double kindRoll = SeededHash.toUnitDouble(SeededHash.mix64(hActive ^ KIND_SALT));
-                if (kindRoll < 0.30 && continentalness < -0.18 && baseHeight < range.seaLevel() - 12.0) {
+                if (kindRoll < 0.30 && continentalness < -0.18 && baseHeight < sea - 6.0) {
                     double angle = SeededHash.toUnitDouble(SeededHash.mix64(hActive ^ ANGLE_SALT)) * Math.PI;
                     double drop = evaluateAbyssalTrench(worldX, worldZ, ddx, ddz, angle, baseHeight, continentalness);
                     if (drop > bestDrop) {
                         bestDrop = drop;
                     }
-                } else if (continentalness >= 0.14 && baseHeight >= range.seaLevel() + 8.0) {
+                } else if (continentalness >= 0.14 && baseHeight > sea + 2.0) {
                     double coastSafety = SeededHash.smoothstep(0.14, 0.34, continentalness);
+                    double heightSafety = SeededHash.smoothstep(sea + 2.0, sea + 20.0, baseHeight);
                     double rawDist = Math.sqrt(distSq);
                     double lift = kindRoll < 0.62
                             ? evaluateShieldColossus(worldX, worldZ, rawDist, baseHeight, geothermalHeat)
                             : evaluateTitanPeak(worldX, worldZ, rawDist, baseHeight, mountainBelt);
-                    lift *= coastSafety;
+                    lift *= coastSafety * heightSafety;
                     if (lift > bestLift) {
                         bestLift = lift;
                     }
@@ -183,8 +186,9 @@ public final class MegaLandmarkField {
             return 0.0;
         }
         double oceanSafety = SeededHash.smoothstep(-0.18, -0.34, continentalness);
+        double depthSafety = SeededHash.smoothstep(range.seaLevel() - 6.0, range.seaLevel() - 26.0, baseHeight);
         double shape = Math.pow(1.0 - dist, 1.55);
         double maxCut = Math.max(0.0, baseHeight - (range.minY() + 12.0));
-        return Math.min(maxCut, shape * targetTrenchDepth * 0.58 * oceanSafety);
+        return Math.min(maxCut, shape * targetTrenchDepth * 0.58 * oceanSafety * depthSafety);
     }
 }
