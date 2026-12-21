@@ -28,3 +28,15 @@ tasks.withType(JavaCompile).configureEach {
 tasks.named('test', Test).configure {
     useJUnitPlatform()
 }
+
+tasks.register('runPreview', JavaExec) {
+    group = 'verification'
+    description = 'Generates offline PNG terrain preview maps in the preview/ folder.'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.entityexep.entitys_worldgen.core.debug.PreviewMapExporter'
+    workingDir = rootProject.layout.projectDirectory.asFile
+    def previewArgs = providers.gradleProperty('previewArgs')
+    if (previewArgs.isPresent()) {
+        args previewArgs.get().trim().split('\\s+') as List<String>
+    }
+}
