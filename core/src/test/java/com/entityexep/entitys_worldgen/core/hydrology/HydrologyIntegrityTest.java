@@ -2,6 +2,8 @@ package com.entityexep.entitys_worldgen.core.hydrology;
 
 import com.entityexep.entitys_worldgen.core.api.HeightRange;
 import com.entityexep.entitys_worldgen.core.api.WorldPresetConfig;
+import com.entityexep.entitys_worldgen.core.sampler.SurfaceColumn;
+import com.entityexep.entitys_worldgen.core.sampler.WorldTerrainSampler;
 import com.entityexep.entitys_worldgen.core.tile.BoundedTileCache;
 import com.entityexep.entitys_worldgen.core.tile.TileKey;
 import org.junit.jupiter.api.Test;
@@ -36,6 +38,8 @@ class HydrologyIntegrityTest {
         );
         HydroTileData tile = provider.getTile(0, 0);
         int size = tile.gridSize;
+        int[] dx = {-1, 1, 0, 0, -1, 1, -1, 1};
+        int[] dz = {0, 0, -1, 1, -1, -1, 1, 1};
 
         for (int z = 1; z < size - 1; z++) {
             for (int x = 1; x < size - 1; x++) {
@@ -45,9 +49,42 @@ class HydrologyIntegrityTest {
                     continue;
                 }
                 float h = tile.height[idx];
+                float ws = tile.waterSurface[idx];
                 assertTrue(Float.isFinite(h), "Non-finite river bed height at " + idx);
-                assertTrue(Float.isFinite(tile.waterSurface[idx]), "Non-finite water surface at " + idx);
-                assertTrue(tile.waterSurface[idx] >= h - 0.01f, "Water surface below riverbed at " + idx);
+                assertTrue(Float.isFinite(ws), "Non-finite water surface at " + idx);
+                assertTrue(ws >= h - 0.01f, "Water surface below riverbed at " + idx);
+
+                boolean hasOutlet = false;
+                for (int d = 0; d < 8; d++) {
+                    int nIdx = tile.index(x + dx[d], z + dz[d]);
+                    if (tile.waterSurface[nIdx] <= ws + 0.01f) {
+                        hasOutlet = true;
+                        break;
+                    }
+                }
+                assertTrue(hasOutlet, "River cell trapped with no downhill/level neighbor at (" + x + ", " + z + ")");
+            }
+        }
+    }
+
+    @Test
+    void riverWaterNeverFloatsAboveBaseTerrain() {
+        WorldTerrainSampler sampler = new WorldTerrainSampler(42L, WorldPresetConfig.balancedContinents(), 64);
+        WorldTerrainSampler.Scratch scratch = new WorldTerrainSampler.Scratch();
+        SurfaceColumn col = new SurfaceColumn();
+        float sea = (float) sampler.heightRange().seaLevel();
+        // Allows up to 1.5 blocks for flat cross-section leveling on sloped sub-cell banks sealed by BANK_SEAL_WIDTH.
+        float maxBankSealTolerance = 1.5f;
+
+        for (int wz = -256; wz < 768; wz += 4) {
+            for (int wx = -256; wx < 768; wx += 4) {
+                sampler.sampleColumn(wx, wz, scratch, col);
+                if (col.waterKind == HydroTileData.WATER_RIVER || col.waterKind == HydroTileData.WATER_WATERFALL) {
+                    float cap = Math.max(sea, col.baseHeight) + maxBankSealTolerance;
+                    assertTrue(col.waterSurface <= cap,
+                            "Floating river water at (" + wx + ", " + wz + "): ws=" + col.waterSurface
+                                    + " baseHeight=" + col.baseHeight);
+                }
             }
         }
     }
@@ -79,8 +116,7 @@ class HydrologyIntegrityTest {
             }
         }
 
-        // Cross-tile transition must not exceed realistic interior terrain steepness.
-        assertTrue(maxSeamDiff <= Math.max(40.0f, maxInteriorDiff * 1.25f),
+        assertTrue(maxSeamDiff <= Math.max(32.0f, maxInteriorDiff * 1.25f),
                 "Seam diff " + maxSeamDiff + " exceeded interior max " + maxInteriorDiff);
     }
 

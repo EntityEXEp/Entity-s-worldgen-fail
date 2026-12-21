@@ -46,11 +46,12 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Custom CPU-driven ChunkGenerator backed by the pure Java 21 :core engine.
- * Uses symmetric floating-point central-difference slopes + organic patch noise
- * and caches the 16x16 interior inside buildSurface to avoid duplicate column sampling.
+ * Uses symmetric floating-point central-difference slopes, slope-aware karst/coasts,
+ * 4-block-deep riverbeds and banks, and caches the 16x16 interior inside buildSurface.
  */
 public final class EwgChunkGenerator extends ChunkGenerator {
 
@@ -92,7 +93,7 @@ public final class EwgChunkGenerator extends ChunkGenerator {
     private final WorldPresetConfig presetConfig;
     private final HeightRange heightRange;
 
-    private volatile WorldTerrainSampler sampler;
+    private final AtomicReference<WorldTerrainSampler> sampler = new AtomicReference<>();
     private final AtomicLong lastChunkGenNanos = new AtomicLong();
     private final AtomicLong generatedChunks = new AtomicLong();
     private final AtomicLong totalChunkGenNanos = new AtomicLong();
@@ -114,7 +115,7 @@ public final class EwgChunkGenerator extends ChunkGenerator {
     }
 
     public WorldTerrainSampler activeSampler() {
-        return sampler;
+        return sampler.get();
     }
 
     public double lastChunkMs() {
@@ -131,15 +132,15 @@ public final class EwgChunkGenerator extends ChunkGenerator {
     }
 
     private WorldTerrainSampler ensureSampler(long seed) {
-        WorldTerrainSampler current = this.sampler;
+        WorldTerrainSampler current = this.sampler.get();
         if (current != null && current.worldSeed() == seed) {
             return current;
         }
         synchronized (this) {
-            current = this.sampler;
+            current = this.sampler.get();
             if (current == null || current.worldSeed() != seed) {
                 current = new WorldTerrainSampler(seed, presetConfig, cacheBudgetMb);
-                this.sampler = current;
+                this.sampler.set(current);
                 if (this.biomeSource instanceof EwgBiomeSource ewgBiomeSource) {
                     ewgBiomeSource.attachSampler(current);
                 }
@@ -182,7 +183,7 @@ public final class EwgChunkGenerator extends ChunkGenerator {
 
     private ChunkAccess generateBaseTerrain(ChunkAccess chunk) {
         long startNs = System.nanoTime();
-        WorldTerrainSampler active = this.sampler;
+        WorldTerrainSampler active = this.sampler.get();
         if (active == null) {
             return chunk;
         }
@@ -291,7 +292,7 @@ public final class EwgChunkGenerator extends ChunkGenerator {
             RandomState randomState,
             ChunkAccess chunk
     ) {
-        WorldTerrainSampler active = this.sampler;
+        WorldTerrainSampler active = this.sampler.get();
         if (active == null) {
             return;
         }
@@ -307,7 +308,6 @@ public final class EwgChunkGenerator extends ChunkGenerator {
         WorldTerrainSampler.Scratch scratch = new WorldTerrainSampler.Scratch();
         SurfaceColumn col = new SurfaceColumn();
 
-        // Sample the 16x16 chunk interior ONCE, plus only the 68-cell border ring for central-difference slopes.
         float[] heightsF = new float[18 * 18];
         int[] surfaceYs = new int[256];
         int[] waterYs = new int[256];
@@ -339,18 +339,7 @@ public final class EwgChunkGenerator extends ChunkGenerator {
             }
         }
 
-        for (int gz = 0; gz < 18; gz++) {
-            int wz = chunkMinZ + gz - 1;
-            int hRow = gz * 18;
-            if (gz == 0 || gz == 17) {
-                for (int gx = 0; gx < 18; gx++) {
-                    heightsF[hRow + gx] = active.sampleSurfaceHeightFloat(chunkMinX + gx - 1, wz, scratch, col);
-                }
-            } else {
-                heightsF[hRow] = active.sampleSurfaceHeightFloat(chunkMinX - 1, wz, scratch, col);
-                heightsF[hRow + 17] = active.sampleSurfaceHeightFloat(chunkMinX + 16, wz, scratch, col);
-            }
-        }
+        sampleBorderHeights(active, chunkMinX, chunkMinZ, scratch, col, heightsF);
 
         for (int lz = 0; lz < 16; lz++) {
             int wz = chunkMinZ + lz;
@@ -385,6 +374,28 @@ public final class EwgChunkGenerator extends ChunkGenerator {
         }
     }
 
+    private static void sampleBorderHeights(
+            WorldTerrainSampler active,
+            int chunkMinX,
+            int chunkMinZ,
+            WorldTerrainSampler.Scratch scratch,
+            SurfaceColumn col,
+            float[] heightsF
+    ) {
+        for (int gz = 0; gz < 18; gz++) {
+            int wz = chunkMinZ + gz - 1;
+            int hRow = gz * 18;
+            if (gz == 0 || gz == 17) {
+                for (int gx = 0; gx < 18; gx++) {
+                    heightsF[hRow + gx] = active.sampleSurfaceHeightFloat(chunkMinX + gx - 1, wz, scratch, col);
+                }
+            } else {
+                heightsF[hRow] = active.sampleSurfaceHeightFloat(chunkMinX - 1, wz, scratch, col);
+                heightsF[hRow + 17] = active.sampleSurfaceHeightFloat(chunkMinX + 16, wz, scratch, col);
+            }
+        }
+    }
+
     @SuppressWarnings("java:S107")
     private static void paintColumnSurface(
             ChunkAccess chunk,
@@ -404,31 +415,20 @@ public final class EwgChunkGenerator extends ChunkGenerator {
             long seed
     ) {
         if (submerged) {
+            boolean isRiverBed = col.waterKind == HydroTileData.WATER_RIVER
+                    || col.waterKind == HydroTileData.WATER_WATERFALL;
             BlockState bed = selectSubmergedBed(col, wx, wz, seed);
-            fillDepth(chunk, lx, lz, surfaceY, minY, 2, bed);
+            fillDepth(chunk, lx, lz, surfaceY, minY, isRiverBed ? 4 : 2, bed);
             return;
         }
 
         if (nearRiver) {
-            if (col.waterSurface >= surfaceY - 1.0f) {
-                BlockState shore = patchNoise > 0.25f ? SAND : (patchNoise < -0.25f ? COARSE_DIRT : GRAVEL);
-                setBlockUnchecked(chunk, lx, surfaceY, lz, shore);
-                fillDepth(chunk, lx, lz, surfaceY - 1, minY, 2, DIRT);
-            } else {
-                setBlockUnchecked(chunk, lx, surfaceY, lz, GRASS_BLOCK);
-                fillDepth(chunk, lx, lz, surfaceY - 1, minY, 3, DIRT);
-            }
+            paintRiverBank(chunk, lx, lz, surfaceY, minY, slope, patchNoise, col.waterSurface);
             return;
         }
 
         int strataShift = Math.round(strataNoise * 7.0f);
-        float snowThreshold = sea + 175.0f + patchNoise * 22.0f;
-        if (col.biome == BiomeId.GLACIAL_PEAKS || surfaceY > snowThreshold) {
-            paintGlacialColumn(chunk, lx, lz, surfaceY, minY, slope, patchNoise, strataShift);
-            return;
-        }
-        if (col.biome == BiomeId.ALPINE_PEAKS && surfaceY > sea + 125.0f + patchNoise * 16.0f) {
-            paintAlpineColumn(chunk, lx, lz, surfaceY, minY, slope, patchNoise, strataShift, col.rockProvince);
+        if (tryPaintHighAltitude(chunk, lx, lz, surfaceY, minY, sea, slope, patchNoise, strataShift, col)) {
             return;
         }
 
@@ -438,16 +438,80 @@ public final class EwgChunkGenerator extends ChunkGenerator {
             return;
         }
 
-        if (surfaceY <= sea + 2 && col.continentalness < 0.08f) {
-            BlockState beach = col.biome == BiomeId.VOLCANIC_CALDERA ? GRAVEL : SAND;
-            fillDepth(chunk, lx, lz, surfaceY, minY, 2, beach);
-            if (surfaceY - 3 > minY) {
-                setBlockUnchecked(chunk, lx, surfaceY - 3, lz, beach == SAND ? SANDSTONE : STONE);
-            }
+        if (surfaceY <= sea + 2 && col.continentalness < 0.08f && slope < 0.85f) {
+            paintBeach(chunk, lx, lz, surfaceY, minY, col.biome);
             return;
         }
 
         paintBiomicSoil(chunk, lx, lz, wx, wz, surfaceY, minY, slope, sea, col.biome, patchNoise, seed);
+    }
+
+    @SuppressWarnings("java:S107")
+    private static boolean tryPaintHighAltitude(
+            ChunkAccess chunk,
+            int lx,
+            int lz,
+            int surfaceY,
+            int minY,
+            int sea,
+            float slope,
+            float patchNoise,
+            int strataShift,
+            SurfaceColumn col
+    ) {
+        float snowThreshold = sea + 175.0f + patchNoise * 22.0f;
+        if (col.biome == BiomeId.GLACIAL_PEAKS || surfaceY > snowThreshold) {
+            paintGlacialColumn(chunk, lx, lz, surfaceY, minY, slope, patchNoise, strataShift);
+            return true;
+        }
+        if (col.biome == BiomeId.ALPINE_PEAKS && surfaceY > sea + 125.0f + patchNoise * 16.0f) {
+            paintAlpineColumn(chunk, lx, lz, surfaceY, minY, slope, patchNoise, strataShift, col.rockProvince);
+            return true;
+        }
+        return false;
+    }
+
+    private static void paintBeach(ChunkAccess chunk, int lx, int lz, int surfaceY, int minY, BiomeId biome) {
+        BlockState beach = biome == BiomeId.VOLCANIC_CALDERA ? GRAVEL : SAND;
+        fillDepth(chunk, lx, lz, surfaceY, minY, 2, beach);
+        if (surfaceY - 3 > minY) {
+            setBlockUnchecked(chunk, lx, surfaceY - 3, lz, beach == SAND ? SANDSTONE : STONE);
+        }
+    }
+
+    @SuppressWarnings("java:S107")
+    private static void paintRiverBank(
+            ChunkAccess chunk,
+            int lx,
+            int lz,
+            int surfaceY,
+            int minY,
+            float slope,
+            float patchNoise,
+            float waterSurface
+    ) {
+        // Use 4-block-deep bank materials so river cuts never reveal random raw sandstone walls.
+        if (slope >= 0.85f) {
+            BlockState bankRock = patchNoise > 0.15f ? ANDESITE : GRAVEL;
+            fillDepth(chunk, lx, lz, surfaceY, minY, 4, bankRock);
+            return;
+        }
+        if (waterSurface >= surfaceY - 1.2f) {
+            BlockState shore = GRAVEL;
+            BlockState sub = GRAVEL;
+            if (patchNoise > 0.25f) {
+                shore = SAND;
+                sub = SAND;
+            } else if (patchNoise < -0.25f) {
+                shore = COARSE_DIRT;
+                sub = DIRT;
+            }
+            setBlockUnchecked(chunk, lx, surfaceY, lz, shore);
+            fillDepth(chunk, lx, lz, surfaceY - 1, minY, 3, sub);
+            return;
+        }
+        setBlockUnchecked(chunk, lx, surfaceY, lz, GRASS_BLOCK);
+        fillDepth(chunk, lx, lz, surfaceY - 1, minY, 3, DIRT);
     }
 
     @SuppressWarnings("java:S107")
@@ -461,7 +525,6 @@ public final class EwgChunkGenerator extends ChunkGenerator {
             float patchNoise,
             int strataShift
     ) {
-        // Broad organic snow blankets & thick glacial walls — zero 1-block checkerboard.
         if (slope < 1.35f + patchNoise * 0.30f) {
             setBlockUnchecked(chunk, lx, surfaceY, lz, SNOW_BLOCK);
             fillDepth(chunk, lx, lz, surfaceY - 1, minY, 3, PACKED_ICE);
@@ -512,37 +575,57 @@ public final class EwgChunkGenerator extends ChunkGenerator {
             float patchNoise,
             long seed
     ) {
-        BlockState top;
-        BlockState filler;
-        switch (biome) {
-            case ALPINE_PEAKS -> {
-                top = surfaceY > sea + 110 ? SNOW_BLOCK : (slope >= 1.1f ? ANDESITE : GRAVEL);
-                filler = ANDESITE;
-            }
-            case KARST_HIGHLANDS -> {
-                // Broad organic limestone outcrops instead of zebra noise dots.
-                top = patchNoise > 0.30f ? CALCITE : GRASS_BLOCK;
-                filler = CALCITE;
-            }
-            case VOLCANIC_CALDERA -> {
-                top = patchNoise > 0.20f ? SMOOTH_BASALT : BASALT;
-                filler = TUFF;
-            }
-            case ANCIENT_PINE_FOREST -> {
-                top = patchNoise > 0.22f ? PODZOL : GRASS_BLOCK;
-                filler = (SeededHash.hash2D(wx >> 2, wz >> 2, seed) & 7L) == 0L ? COARSE_DIRT : DIRT;
-            }
-            case PRISMATIC_CRYSTAL_HOLLOW -> {
-                top = patchNoise > 0.28f ? AMETHYST : CALCITE;
-                filler = CALCITE;
-            }
-            default -> {
-                top = GRASS_BLOCK;
-                filler = DIRT;
-            }
-        }
+        BlockState top = selectSoilTop(biome, wx, wz, surfaceY, sea, slope, patchNoise);
+        BlockState filler = selectSoilFiller(biome, wx, wz, slope, patchNoise, seed);
         setBlockUnchecked(chunk, lx, surfaceY, lz, top);
         fillDepth(chunk, lx, lz, surfaceY - 1, minY, 3, filler);
+    }
+
+    private static BlockState selectSoilTop(
+            BiomeId biome,
+            int wx,
+            int wz,
+            int surfaceY,
+            int sea,
+            float slope,
+            float patchNoise
+    ) {
+        return switch (biome) {
+            case ALPINE_PEAKS -> {
+                if (surfaceY > sea + 110) {
+                    yield SNOW_BLOCK;
+                }
+                yield slope >= 1.1f ? ANDESITE : GRAVEL;
+            }
+            case KARST_HIGHLANDS -> {
+                if (slope >= 0.85f + patchNoise * 0.20f) {
+                    yield CALCITE;
+                }
+                yield patchNoise > 0.55f ? COARSE_DIRT : GRASS_BLOCK;
+            }
+            case VOLCANIC_CALDERA -> patchNoise > 0.20f ? SMOOTH_BASALT : BASALT;
+            case ANCIENT_PINE_FOREST -> patchNoise > 0.22f ? PODZOL : GRASS_BLOCK;
+            case PRISMATIC_CRYSTAL_HOLLOW -> patchNoise > 0.28f ? AMETHYST : CALCITE;
+            default -> GRASS_BLOCK;
+        };
+    }
+
+    private static BlockState selectSoilFiller(
+            BiomeId biome,
+            int wx,
+            int wz,
+            float slope,
+            float patchNoise,
+            long seed
+    ) {
+        return switch (biome) {
+            case ALPINE_PEAKS -> ANDESITE;
+            case KARST_HIGHLANDS -> (slope >= 0.85f + patchNoise * 0.20f) ? CALCITE : DIRT;
+            case VOLCANIC_CALDERA -> TUFF;
+            case ANCIENT_PINE_FOREST -> (SeededHash.hash2D(wx >> 2, wz >> 2, seed) & 7L) == 0L ? COARSE_DIRT : DIRT;
+            case PRISMATIC_CRYSTAL_HOLLOW -> CALCITE;
+            default -> DIRT;
+        };
     }
 
     private static BlockState selectStratifiedCliff(RockProvince province, BiomeId biome, int bandY) {
@@ -552,10 +635,16 @@ public final class EwgChunkGenerator extends ChunkGenerator {
         if (biome == BiomeId.PRISMATIC_CRYSTAL_HOLLOW) {
             return (bandY & 7) == 0 ? AMETHYST : CALCITE;
         }
+        int mod16 = bandY & 15;
         return switch (province) {
-            case GRANITE_SHIELD -> (bandY & 15) < 4 ? GRANITE : ((bandY & 15) < 10 ? ANDESITE : STONE);
-            case LIMESTONE_KARST -> (bandY & 15) < 5 ? DRIPSTONE : CALCITE;
-            case SEDIMENTARY_BASIN -> (bandY & 15) < 5 ? TERRACOTTA : SANDSTONE;
+            case GRANITE_SHIELD -> {
+                if (mod16 < 4) {
+                    yield GRANITE;
+                }
+                yield mod16 < 10 ? ANDESITE : STONE;
+            }
+            case LIMESTONE_KARST -> mod16 < 5 ? DRIPSTONE : CALCITE;
+            case SEDIMENTARY_BASIN -> mod16 < 5 ? TERRACOTTA : SANDSTONE;
             case BASALT_VOLCANIC -> (bandY & 7) < 3 ? TUFF : BASALT;
         };
     }
@@ -632,7 +721,7 @@ public final class EwgChunkGenerator extends ChunkGenerator {
             LevelHeightAccessor level,
             RandomState random
     ) {
-        WorldTerrainSampler active = this.sampler;
+        WorldTerrainSampler active = this.sampler.get();
         if (active == null) {
             return heightRange.seaLevel();
         }
@@ -645,7 +734,7 @@ public final class EwgChunkGenerator extends ChunkGenerator {
         int minY = level.getMinBuildHeight();
         int height = level.getHeight();
         BlockState[] states = new BlockState[height];
-        WorldTerrainSampler active = this.sampler;
+        WorldTerrainSampler active = this.sampler.get();
         if (active == null) {
             for (int i = 0; i < height; i++) {
                 states[i] = (minY + i) <= heightRange.seaLevel() ? STONE : AIR;
@@ -674,7 +763,7 @@ public final class EwgChunkGenerator extends ChunkGenerator {
 
     @Override
     public void addDebugScreenInfo(List<String> info, RandomState random, BlockPos pos) {
-        WorldTerrainSampler active = this.sampler;
+        WorldTerrainSampler active = this.sampler.get();
         if (active == null) {
             info.add("EWG: sampler not initialized");
             return;

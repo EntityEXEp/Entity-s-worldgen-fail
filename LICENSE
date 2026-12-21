@@ -33,7 +33,7 @@ Explicit Permissions (granted without asking):
   resource packs, datapacks, or translations that override or extend this mod's
   resources, without redistributing mod code or JAR files.
 - Addons & Integrations: You may depend on this mod's public API package
-  (com.entityexep.entitys_worldgen.api) to build addons or integrations,
+  (com.entityexep.entitys_worldgen.core.api) to build addons or integrations,
   without copying or redistributing this mod's source code or JAR files.
 - GitHub Viewing & Contributions: Viewing and forking the repository solely as
   permitted by GitHub's Terms of Service (for example, to inspect code or

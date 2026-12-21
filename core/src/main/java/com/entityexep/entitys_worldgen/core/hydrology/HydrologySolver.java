@@ -8,23 +8,24 @@ import java.util.Arrays;
 /**
  * Primitive, allocation-lean continental hydrology solver implementing:
  * - Binary min-heap Priority-Flood with distance-weighted epsilon and hash-rotated neighbor scans
- * - Hybrid Depression Breaching vs deep highland lakes (Lindsay 2016: breaches pits < 18 blocks)
- * - Post-breach re-flood so receiver trees and floodOrder stay strictly consistent with carved terrain
- * - Moisture-weighted flow accumulation (reverse topological pass)
- * - Stream Power Law incision and rock-hardness thermal relaxation
- * - Waterfall (knickpoint) detection and symmetric smoothed downstream current vectors (vx, vz)
+ * - Single-gorge depression breaching from each basin's deepest point (eliminates flat BFS row terraces)
+ * - 2-pass coupled implicit FastScape erosion + re-flood (pulls parallel D8 streams into valleys)
+ * - Moisture-weighted flow accumulation, hillslope diffusion, and rare dramatic waterfalls
+ * - Symmetric order-independent smoothed downstream current vectors (vx, vz)
  */
 public final class HydrologySolver {
 
     private static final int[] DX = {-1, 1, 0, 0, -1, 1, -1, 1};
     private static final int[] DZ = {0, 0, -1, 1, -1, -1, 1, 1};
-    private static final float DIAGONAL_DIST = 1.4142135f;
+    private static final float DIAGONAL_DIST = (float) Math.sqrt(2.0);
     private static final float FLOOD_EPSILON = 0.002f;
-    // Higher lake threshold turns shallow valley blockages into scenic breached canyons
-    // while keeping deep alpine/basin depressions as genuine highland lakes.
-    private static final float LAKE_MIN_DEPTH_BLOCKS = 18.0f;
-    private static final int LAKE_MIN_CELLS = 10;
-    private static final float WATERFALL_MIN_DROP = 8.0f;
+    private static final float LAKE_MIN_DEPTH_BLOCKS = 36.0f;
+    private static final int LAKE_MIN_CELLS = 14;
+    private static final int LAKE_MAX_CELLS = 1400;
+    private static final int BREACH_MAX_STEPS = 96;
+    private static final float WATERFALL_MIN_DROP = 14.0f;
+    private static final float FASTSCAPE_DTK_PASS1 = 0.28f;
+    private static final float FASTSCAPE_DTK_PASS2 = 0.14f;
     private static final long NEIGHBOR_ORDER_SALT = 0x4C2A7E1B93D5F081L;
 
     private HydrologySolver() {
@@ -84,21 +85,16 @@ public final class HydrologySolver {
 
     public static void solve(WorkBuffers buf, WorldPresetConfig config, int stepBlocks) {
         int size = buf.totalSize;
-        int n = buf.cellCount;
-        float sea = config.heightRange().seaLevel();
+        float sea = (float) config.heightRange().seaLevel();
+        boolean erosionEnabled = config.modules().erosionEnabled();
+        float erosionStrength = (float) config.erosionStrength();
 
-        System.arraycopy(buf.rawHeight, 0, buf.height, 0, n);
+        System.arraycopy(buf.rawHeight, 0, buf.height, 0, buf.cellCount);
 
-        if (config.modules().erosionEnabled()) {
+        if (erosionEnabled) {
             ThermalAndStreamPowerEroder.applyThermalRelaxation(
-                    buf.height,
-                    buf.provinceOrdinal,
-                    buf.deltaScratch,
-                    size,
-                    stepBlocks,
-                    sea,
-                    (float) config.erosionStrength(),
-                    2
+                    buf.height, buf.provinceOrdinal, buf.deltaScratch,
+                    size, stepBlocks, sea, erosionStrength, 2
             );
         }
 
@@ -107,30 +103,35 @@ public final class HydrologySolver {
             return;
         }
 
+        float riverThreshold = computeRiverThreshold(config);
+
+        // Pass 1: flood -> carve single outflow gorge per shallow/oversized depression -> FastScape valleys.
         runPriorityFlood(buf, size, sea);
-        boolean anyBreached = classifyLakesAndBreachShallowPits(buf, size, sea);
-        if (anyBreached) {
-            // Re-run flood after breaching so receiver[] and floodOrder[] match the carved channels.
-            runPriorityFlood(buf, size, sea);
-        }
+        boolean anyBreached = classifyLakesAndBreachDepressions(buf, size, sea);
         accumulateFlux(buf, sea);
 
-        float riverThreshold = computeRiverThreshold(config);
-        if (config.modules().erosionEnabled()) {
+        if (erosionEnabled) {
             ThermalAndStreamPowerEroder.applyStreamPowerIncision(
-                    buf.height,
-                    buf.waterSurface,
-                    buf.flux,
-                    buf.temperature,
-                    buf.provinceOrdinal,
-                    buf.isLake,
-                    buf.floodOrder,
-                    buf.receiver,
-                    size,
-                    stepBlocks,
-                    sea,
-                    (float) config.erosionStrength(),
-                    riverThreshold
+                    buf.height, buf.waterSurface, buf.flux, buf.temperature, buf.provinceOrdinal,
+                    buf.isLake, buf.floodOrder, buf.receiver, size, stepBlocks, sea,
+                    erosionStrength, riverThreshold, FASTSCAPE_DTK_PASS1
+            );
+            ThermalAndStreamPowerEroder.applyHillslopeDiffusion(
+                    buf.height, buf.deltaScratch, size, sea, erosionStrength * 0.08f
+            );
+        }
+
+        // Pass 2: re-flood through carved gorges and V-valleys so tributaries converge dendritically.
+        if (anyBreached || erosionEnabled) {
+            runPriorityFlood(buf, size, sea);
+            accumulateFlux(buf, sea);
+        }
+
+        if (erosionEnabled) {
+            ThermalAndStreamPowerEroder.applyStreamPowerIncision(
+                    buf.height, buf.waterSurface, buf.flux, buf.temperature, buf.provinceOrdinal,
+                    buf.isLake, buf.floodOrder, buf.receiver, size, stepBlocks, sea,
+                    erosionStrength, riverThreshold, FASTSCAPE_DTK_PASS2
             );
         }
 
@@ -139,7 +140,7 @@ public final class HydrologySolver {
 
     public static float computeRiverThreshold(WorldPresetConfig config) {
         double freq = Math.max(0.25, config.riverFrequency());
-        return (float) (42.0 / freq);
+        return (float) (46.0 / freq);
     }
 
     public static float channelWidthBlocks(float flux, float riverThreshold) {
@@ -171,10 +172,23 @@ public final class HydrologySolver {
     }
 
     private static void runPriorityFlood(WorkBuffers buf, int size, float sea) {
+        int heapSize = seedPriorityFlood(buf, size, sea);
+        int orderPtr = 0;
+
+        while (heapSize > 0) {
+            int u = buf.heapIndex[1];
+            float fillElev = buf.heapValue[1];
+            heapSize = heapPop(buf.heapIndex, buf.heapValue, heapSize);
+            buf.floodOrder[orderPtr++] = u;
+            heapSize = expandFloodNeighbors(buf, size, u, fillElev, heapSize);
+        }
+    }
+
+    private static int seedPriorityFlood(WorkBuffers buf, int size, float sea) {
         Arrays.fill(buf.closed, (byte) 0);
         Arrays.fill(buf.receiver, -1);
-
         int heapSize = 0;
+
         for (int z = 0; z < size; z++) {
             int row = z * size;
             boolean zBorder = z == 0 || z == size - 1;
@@ -192,124 +206,151 @@ public final class HydrologySolver {
                 }
             }
         }
-
-        int orderPtr = 0;
-        while (heapSize > 0) {
-            int u = buf.heapIndex[1];
-            float fillElev = buf.heapValue[1];
-            heapSize = heapPop(buf.heapIndex, buf.heapValue, heapSize);
-            buf.floodOrder[orderPtr++] = u;
-
-            int ux = u % size;
-            int uz = u / size;
-            // Deterministic hash rotation breaks rigid scan bias without altering height.
-            int startDir = (int) (SeededHash.hash2D(ux, uz, NEIGHBOR_ORDER_SALT) & 7L);
-            for (int k = 0; k < 8; k++) {
-                int d = (startDir + k) & 7;
-                int nx = ux + DX[d];
-                int nz = uz + DZ[d];
-                if (nx < 0 || nz < 0 || nx >= size || nz >= size) {
-                    continue;
-                }
-                int v = nz * size + nx;
-                if (buf.closed[v] != 0) {
-                    continue;
-                }
-                buf.closed[v] = 1;
-                buf.receiver[v] = u;
-                // Weight epsilon by Euclidean step distance so diagonals do not get a sqrt(2) slope advantage.
-                float stepCost = d >= 4 ? DIAGONAL_DIST : 1.0f;
-                float minSurface = fillElev + FLOOD_EPSILON * stepCost;
-                float ws = Math.max(buf.height[v], minSurface);
-                buf.waterSurface[v] = ws;
-                heapSize = heapPush(buf.heapIndex, buf.heapValue, heapSize, v, ws);
-            }
-        }
+        return heapSize;
     }
 
-    private static boolean classifyLakesAndBreachShallowPits(WorkBuffers buf, int size, float sea) {
+    private static int expandFloodNeighbors(WorkBuffers buf, int size, int u, float fillElev, int heapSize) {
+        int ux = u % size;
+        int uz = u / size;
+        int startDir = (int) (SeededHash.hash2D(ux, uz, NEIGHBOR_ORDER_SALT) & 7L);
+        int curHeap = heapSize;
+
+        for (int k = 0; k < 8; k++) {
+            int d = (startDir + k) & 7;
+            int nx = ux + DX[d];
+            int nz = uz + DZ[d];
+            if (nx < 0 || nz < 0 || nx >= size || nz >= size) {
+                continue;
+            }
+            int v = nz * size + nx;
+            if (buf.closed[v] != 0) {
+                continue;
+            }
+            buf.closed[v] = 1;
+            buf.receiver[v] = u;
+            float stepCost = d >= 4 ? DIAGONAL_DIST : 1.0f;
+            float ws = Math.max(buf.height[v], fillElev + FLOOD_EPSILON * stepCost);
+            buf.waterSurface[v] = ws;
+            curHeap = heapPush(buf.heapIndex, buf.heapValue, curHeap, v, ws);
+        }
+        return curHeap;
+    }
+
+    private static boolean classifyLakesAndBreachDepressions(WorkBuffers buf, int size, float sea) {
         Arrays.fill(buf.isLake, (byte) 0);
         Arrays.fill(buf.compId, 0);
         int nextComp = 1;
         boolean anyBreached = false;
 
         for (int i = 0; i < buf.cellCount; i++) {
-            if (buf.compId[i] != 0 || buf.height[i] < sea) {
+            if (buf.compId[i] != 0 || buf.height[i] < sea || (buf.waterSurface[i] - buf.height[i]) <= 0.15f) {
                 continue;
             }
-            float depth = buf.waterSurface[i] - buf.height[i];
-            if (depth <= 0.15f) {
-                continue;
-            }
-
-            int comp = nextComp++;
-            float refLevel = buf.waterSurface[i];
-            int head = 0;
-            int tail = 0;
-            buf.bfsQueue[tail++] = i;
-            buf.compId[i] = comp;
-            float maxDepth = depth;
-
-            while (head < tail) {
-                int u = buf.bfsQueue[head++];
-                int ux = u % size;
-                int uz = u / size;
-                for (int d = 0; d < 8; d++) {
-                    int nx = ux + DX[d];
-                    int nz = uz + DZ[d];
-                    if (nx < 0 || nz < 0 || nx >= size || nz >= size) {
-                        continue;
-                    }
-                    int v = nz * size + nx;
-                    if (buf.compId[v] != 0 || buf.height[v] < sea) {
-                        continue;
-                    }
-                    float vDepth = buf.waterSurface[v] - buf.height[v];
-                    if (vDepth > 0.15f && Math.abs(buf.waterSurface[v] - refLevel) < 1.5f) {
-                        buf.compId[v] = comp;
-                        buf.bfsQueue[tail++] = v;
-                        if (vDepth > maxDepth) {
-                            maxDepth = vDepth;
-                        }
-                    }
-                }
-            }
-
-            if (maxDepth >= LAKE_MIN_DEPTH_BLOCKS && tail >= LAKE_MIN_CELLS) {
-                for (int k = 0; k < tail; k++) {
-                    buf.isLake[buf.bfsQueue[k]] = 1;
-                }
-            } else {
-                for (int k = 0; k < tail; k++) {
-                    if (breachAlongPath(buf, buf.bfsQueue[k], sea)) {
-                        anyBreached = true;
-                    }
-                }
+            if (resolveDepression(buf, size, sea, i, nextComp++)) {
+                anyBreached = true;
             }
         }
         return anyBreached;
     }
 
-    private static boolean breachAlongPath(WorkBuffers buf, int startCell, float sea) {
+    private static boolean resolveDepression(WorkBuffers buf, int size, float sea, int seedCell, int comp) {
+        float refLevel = buf.waterSurface[seedCell];
+        int head = 0;
+        int tail = 0;
+        buf.bfsQueue[tail++] = seedCell;
+        buf.compId[seedCell] = comp;
+        float maxDepth = refLevel - buf.height[seedCell];
+        int deepestCell = seedCell;
+        float deepestHeight = buf.height[seedCell];
+
+        while (head < tail) {
+            int u = buf.bfsQueue[head++];
+            int ux = u % size;
+            int uz = u / size;
+            for (int d = 0; d < 8; d++) {
+                int v = validNeighbor(ux + DX[d], uz + DZ[d], size);
+                if (v < 0 || !canJoinDepression(buf, v, sea, refLevel)) {
+                    continue;
+                }
+                buf.compId[v] = comp;
+                buf.bfsQueue[tail++] = v;
+                maxDepth = Math.max(maxDepth, buf.waterSurface[v] - buf.height[v]);
+                if (buf.height[v] < deepestHeight) {
+                    deepestHeight = buf.height[v];
+                    deepestCell = v;
+                }
+            }
+        }
+
+        if (maxDepth >= LAKE_MIN_DEPTH_BLOCKS && tail >= LAKE_MIN_CELLS && tail <= LAKE_MAX_CELLS) {
+            for (int k = 0; k < tail; k++) {
+                buf.isLake[buf.bfsQueue[k]] = 1;
+            }
+            return false;
+        }
+
+        // Carve ONE V-shaped outflow gorge from the deepest point instead of flattening every cell in BFS scan order.
+        float maxCarve = tail > LAKE_MAX_CELLS ? 64.0f : LAKE_MIN_DEPTH_BLOCKS;
+        return breachSingleGorge(buf, size, deepestCell, sea, maxCarve);
+    }
+
+    private static int validNeighbor(int nx, int nz, int size) {
+        if (nx < 0 || nz < 0 || nx >= size || nz >= size) {
+            return -1;
+        }
+        return nz * size + nx;
+    }
+
+    private static boolean canJoinDepression(WorkBuffers buf, int v, float sea, float refLevel) {
+        if (buf.compId[v] != 0 || buf.height[v] < sea) {
+            return false;
+        }
+        float vDepth = buf.waterSurface[v] - buf.height[v];
+        return vDepth > 0.15f && Math.abs(buf.waterSurface[v] - refLevel) < 1.5f;
+    }
+
+    private static boolean breachSingleGorge(WorkBuffers buf, int size, int startCell, float sea, float maxCarve) {
         float target = Math.max(sea + 0.05f, buf.height[startCell]);
         int curr = buf.receiver[startCell];
         int steps = 0;
         boolean breached = false;
-        while (curr >= 0 && steps < 32) {
-            if (buf.height[curr] < sea || buf.isLake[curr] != 0 || buf.height[curr] <= target) {
+
+        while (curr >= 0 && steps < BREACH_MAX_STEPS) {
+            float oldH = buf.height[curr];
+            if (oldH < sea || buf.isLake[curr] != 0 || oldH <= target) {
                 break;
             }
-            float allowed = Math.max(sea + 0.05f, buf.height[curr] - LAKE_MIN_DEPTH_BLOCKS);
+            float allowed = Math.max(sea + 0.05f, oldH - maxCarve);
             float carved = Math.max(target, allowed);
-            if (carved < buf.height[curr]) {
+            if (carved < oldH) {
+                float cut = oldH - carved;
                 buf.height[curr] = carved;
                 buf.waterSurface[curr] = Math.min(buf.waterSurface[curr], carved + FLOOD_EPSILON);
+                softenGorgeWalls(buf, size, curr, carved, cut, sea);
                 breached = true;
             }
             curr = buf.receiver[curr];
             steps++;
         }
         return breached;
+    }
+
+    private static void softenGorgeWalls(WorkBuffers buf, int size, int curr, float carved, float cut, float sea) {
+        int cx = curr % size;
+        int cz = curr / size;
+        float wallCutMax = cut * 0.42f;
+        for (int d = 0; d < 4; d++) {
+            int n = validNeighbor(cx + DX[d], cz + DZ[d], size);
+            if (n < 0 || buf.isLake[n] != 0) {
+                continue;
+            }
+            float nh = buf.height[n];
+            if (nh <= sea + 1.0f || nh <= carved + 1.0f) {
+                continue;
+            }
+            float lowered = Math.max(carved + 1.0f, nh - wallCutMax);
+            buf.height[n] = lowered;
+        }
     }
 
     private static void accumulateFlux(WorkBuffers buf, float sea) {
@@ -326,8 +367,12 @@ public final class HydrologySolver {
     }
 
     private static void finalizeWaterAndVectors(WorkBuffers buf, int size, float sea, float riverThreshold) {
-        for (int p = 0; p < buf.cellCount; p++) {
-            int u = buf.floodOrder[p];
+        classifyWaterCells(buf, size, sea, riverThreshold);
+        smoothRiverVectors(buf);
+    }
+
+    private static void classifyWaterCells(WorkBuffers buf, int size, float sea, float riverThreshold) {
+        for (int u : buf.floodOrder) {
             if (buf.height[u] < sea) {
                 buf.waterKind[u] = HydroTileData.WATER_OCEAN;
                 buf.waterSurface[u] = sea;
@@ -336,72 +381,84 @@ public final class HydrologySolver {
                 continue;
             }
             int v = buf.receiver[u];
-            if (buf.isLake[u] != 0) {
-                buf.waterKind[u] = HydroTileData.WATER_LAKE;
-                if (v >= 0 && buf.waterSurface[u] < buf.waterSurface[v]) {
-                    buf.waterSurface[u] = buf.waterSurface[v];
-                }
-            } else {
-                float minWs = v >= 0 ? buf.waterSurface[v] : sea;
-                buf.waterSurface[u] = Math.max(buf.height[u], minWs);
-                if (buf.flux[u] >= riverThreshold) {
-                    float drop = v >= 0 ? (buf.waterSurface[u] - buf.waterSurface[v]) : 0.0f;
-                    buf.waterKind[u] = drop >= WATERFALL_MIN_DROP
-                            ? HydroTileData.WATER_WATERFALL
-                            : HydroTileData.WATER_RIVER;
-                } else {
-                    buf.waterKind[u] = HydroTileData.WATER_DRY;
-                }
-            }
-
-            if (v >= 0) {
-                float vx = (v % size) - (u % size);
-                float vz = (v / size) - (u / size);
-                float len = (float) Math.sqrt(vx * vx + vz * vz);
-                if (len > 1e-4f) {
-                    buf.dirX[u] = vx / len;
-                    buf.dirZ[u] = vz / len;
-                } else {
-                    buf.dirX[u] = 0.0f;
-                    buf.dirZ[u] = 0.0f;
-                }
-            } else {
-                buf.dirX[u] = 0.0f;
-                buf.dirZ[u] = 0.0f;
-            }
+            buf.waterKind[u] = resolveLandWaterKind(buf, u, v, sea, riverThreshold);
+            assignFlowDirection(buf, size, u, v);
         }
+    }
 
+    private static byte resolveLandWaterKind(WorkBuffers buf, int u, int v, float sea, float riverThreshold) {
+        if (buf.isLake[u] != 0) {
+            if (v >= 0 && buf.waterSurface[u] < buf.waterSurface[v]) {
+                buf.waterSurface[u] = buf.waterSurface[v];
+            }
+            return HydroTileData.WATER_LAKE;
+        }
+        float minWs = v >= 0 ? buf.waterSurface[v] : sea;
+        buf.waterSurface[u] = Math.max(buf.height[u], minWs);
+        if (buf.flux[u] < riverThreshold) {
+            return HydroTileData.WATER_DRY;
+        }
+        float drop = v >= 0 ? (buf.waterSurface[u] - buf.waterSurface[v]) : 0.0f;
+        return drop >= WATERFALL_MIN_DROP ? HydroTileData.WATER_WATERFALL : HydroTileData.WATER_RIVER;
+    }
+
+    private static void assignFlowDirection(WorkBuffers buf, int size, int u, int v) {
+        if (v < 0) {
+            buf.dirX[u] = 0.0f;
+            buf.dirZ[u] = 0.0f;
+            return;
+        }
+        int vx = (v % size) - (u % size);
+        int vz = (v / size) - (u / size);
+        double len = Math.sqrt((double) vx * vx + (double) vz * vz);
+        if (len > 1e-4) {
+            buf.dirX[u] = (float) (vx / len);
+            buf.dirZ[u] = (float) (vz / len);
+        } else {
+            buf.dirX[u] = 0.0f;
+            buf.dirZ[u] = 0.0f;
+        }
+    }
+
+    private static void smoothRiverVectors(WorkBuffers buf) {
         // Reuse dead buf.moisture as smoothed dirZ buffer (never read after accumulateFlux)
         // so both dirX and dirZ smoothing are strictly symmetric and order-independent.
         float[] smoothX = buf.deltaScratch;
         float[] smoothZ = buf.moisture;
         for (int i = 0; i < buf.cellCount; i++) {
-            if (buf.waterKind[i] != HydroTileData.WATER_RIVER && buf.waterKind[i] != HydroTileData.WATER_WATERFALL) {
-                continue;
-            }
-            int v = buf.receiver[i];
-            if (v < 0) {
-                smoothX[i] = buf.dirX[i];
-                smoothZ[i] = buf.dirZ[i];
-                continue;
-            }
-            float bx = buf.dirX[i] * 0.65f + buf.dirX[v] * 0.35f;
-            float bz = buf.dirZ[i] * 0.65f + buf.dirZ[v] * 0.35f;
-            float len = (float) Math.sqrt(bx * bx + bz * bz);
-            if (len > 1e-4f) {
-                smoothX[i] = bx / len;
-                smoothZ[i] = bz / len;
-            } else {
-                smoothX[i] = buf.dirX[i];
-                smoothZ[i] = buf.dirZ[i];
+            if (isRiverLike(buf.waterKind[i])) {
+                computeSmoothedVector(buf, i, smoothX, smoothZ);
             }
         }
         for (int i = 0; i < buf.cellCount; i++) {
-            if (buf.waterKind[i] == HydroTileData.WATER_RIVER || buf.waterKind[i] == HydroTileData.WATER_WATERFALL) {
+            if (isRiverLike(buf.waterKind[i])) {
                 buf.dirX[i] = smoothX[i];
                 buf.dirZ[i] = smoothZ[i];
             }
         }
+    }
+
+    private static void computeSmoothedVector(WorkBuffers buf, int i, float[] smoothX, float[] smoothZ) {
+        int v = buf.receiver[i];
+        if (v < 0) {
+            smoothX[i] = buf.dirX[i];
+            smoothZ[i] = buf.dirZ[i];
+            return;
+        }
+        float bx = buf.dirX[i] * 0.65f + buf.dirX[v] * 0.35f;
+        float bz = buf.dirZ[i] * 0.65f + buf.dirZ[v] * 0.35f;
+        float len = (float) Math.sqrt(bx * bx + bz * bz);
+        if (len > 1e-4f) {
+            smoothX[i] = bx / len;
+            smoothZ[i] = bz / len;
+        } else {
+            smoothX[i] = buf.dirX[i];
+            smoothZ[i] = buf.dirZ[i];
+        }
+    }
+
+    private static boolean isRiverLike(byte kind) {
+        return kind == HydroTileData.WATER_RIVER || kind == HydroTileData.WATER_WATERFALL;
     }
 
     private static int heapPush(int[] heapIdx, float[] heapVal, int size, int cell, float val) {
