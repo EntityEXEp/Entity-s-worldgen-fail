@@ -40,3 +40,15 @@ tasks.register('runPreview', JavaExec) {
         args previewArgs.get().trim().split('\\s+') as List<String>
     }
 }
+
+tasks.register('runCavePreview', JavaExec) {
+    group = 'verification'
+    description = 'Generates offline 2D vertical cross-section PNG previews of all 3D cave systems.'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.entityexep.entitys_worldgen.core.debug.CaveCrossSectionExporter'
+    workingDir = rootProject.layout.projectDirectory.asFile
+    def previewArgs = providers.gradleProperty('previewArgs')
+    if (previewArgs.isPresent()) {
+        args previewArgs.get().trim().split('\\s+') as List<String>
+    }
+}

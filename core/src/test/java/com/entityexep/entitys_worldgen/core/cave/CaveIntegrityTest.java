@@ -193,7 +193,6 @@ class CaveIntegrityTest {
         CaveSample sample = new CaveSample();
         int levelsOpen = 0;
         int totalLevels = 0;
-        // Must stay continuously carved well below the old 38-block cutoff down toward karst aquifer (~y=32).
         for (int y = 110; y >= 36; y -= 4) {
             totalLevels++;
             boolean anyOpen = false;
@@ -378,17 +377,23 @@ class CaveIntegrityTest {
                     }
                 }
                 if (maxLavaHere > Integer.MIN_VALUE) {
-                    long key = TileKey.pack(Math.floorDiv(x, cellSize), Math.floorDiv(z, cellSize));
-                    Integer prev = lavaSurfaceByCell.putIfAbsent(key, maxLavaHere);
-                    if (prev != null) {
-                        assertEquals(prev, maxLavaHere,
-                                "Sloped magma pocket lava surface inside cell at (" + x + ", " + z + ")");
+                    assertTrue(maxLavaHere <= expectedLavaY,
+                            "Lava exceeded pocket level at (" + x + ", " + z + ")");
+                    sampler.samplePoint(x, maxLavaHere + 1, z, volc, sample);
+                    // Only free lava-to-air surfaces define the lake surface; outer rims press against solid basalt ceilings.
+                    if (sample.fillKind == CaveSample.FILL_AIR) {
+                        long key = TileKey.pack(Math.floorDiv(x, cellSize), Math.floorDiv(z, cellSize));
+                        Integer prev = lavaSurfaceByCell.putIfAbsent(key, maxLavaHere);
+                        if (prev != null) {
+                            assertEquals(prev, maxLavaHere,
+                                    "Sloped magma pocket lava surface inside cell at (" + x + ", " + z + ")");
+                        }
+                        assertEquals(expectedLavaY, maxLavaHere);
                     }
-                    assertEquals(expectedLavaY, maxLavaHere);
                 }
             }
         }
-        assertTrue(!lavaSurfaceByCell.isEmpty(), "Expected at least one elevated geothermal magma pocket");
+        assertFalse(lavaSurfaceByCell.isEmpty(), "Expected at least one open geothermal magma pocket surface");
     }
 
     @Test
@@ -410,7 +415,6 @@ class CaveIntegrityTest {
             }
         }
 
-        // Verify read-only concurrent sampleBlock access against a single shared ChunkCaveGrid.
         ExecutorService pool = Executors.newFixedThreadPool(8);
         try {
             List<Callable<float[]>> tasks = new ArrayList<>();

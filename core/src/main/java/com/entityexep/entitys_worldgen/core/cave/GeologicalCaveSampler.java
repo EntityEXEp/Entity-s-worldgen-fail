@@ -10,18 +10,19 @@ import com.entityexep.entitys_worldgen.core.math.SimplexNoise;
 import java.util.Arrays;
 
 /**
- * Speleogenesis v2: stateless, thread-safe 3D geological cave generator supporting 5 systems:
+ * Speleogenesis v2.1: stateless, thread-safe 3D geological cave generator supporting 5 systems:
  * - KARST_RIVER: phreatic upper oval + entrenched vadose canyon ("keyhole" cross-section)
  *   carrying underground rivers along limestone bedding planes
  * - MOUNTAIN_CATHEDRAL: towering 30-65 block halls under high peaks with bedding ledges,
- *   breakdown floor mounds, and flared natural rock pillars
+ *   breakdown floor mounds, and thick flared natural rock pillars
  * - TECTONIC_GALLERY: multi-level strata galleries linked by strike-aligned anisotropic fault fissures
  * - FLOODED_GROTTO: flank-margin flattened submarine mixing chambers and ocean tubes
  * - VOLCANIC_MAGMA: flat-floored arched pyroducts (lava tubes), deep mantle magma chambers
- *   (global lava at y <= -54), and isolated flat-surface cellular magma pockets under land
+ *   (global lava at y <= -54), and isolated flat-surface cellular magma bowls under land
  *
- * Uses clamped SDF envelope masking for high 4x8x4 trilinear fidelity and chunk-seam continuity,
- * and sloping meandering entrance shafts that actually descend to the target cave horizon.
+ * Optimizations:
+ * - Entrance cell 3x3 lookups are hoisted once per coarse 5x5 column (zero per-Y cell hashing)
+ * - Callers hoist requiredCoverBlocks() once per (x, z) column via the 7-arg sampleBlock overload
  */
 public final class GeologicalCaveSampler {
 
@@ -49,6 +50,7 @@ public final class GeologicalCaveSampler {
     public static final double ENTRANCE_CELL_SIZE = 260.0;
     private static final double ENTRANCE_SPAWN_CHANCE = 0.24;
     private static final double ENTRANCE_MAX_DROP = 150.0;
+    private static final int MAX_CACHED_ENTRANCES = 4;
 
     private static final long OFFSET_Z_SALT = 0x7A4B2E19C3D5F681L;
     private static final long ACTIVE_SALT = 0x9E3779B97F4A7C15L;
@@ -178,7 +180,7 @@ public final class GeologicalCaveSampler {
 
     /**
      * Reusable ~10.5 KB coarse 3D cave grid (4x8x4 spacing) with Y as the innermost stride-1 axis.
-     * Read-only once {@link #fillChunkGrid} completes (no mutable scratch state touched during reads).
+     * Read-only once {@link #fillChunkGrid} completes.
      */
     public static final class ChunkCaveGrid {
         public final int minY;
@@ -238,6 +240,15 @@ public final class GeologicalCaveSampler {
         }
     }
 
+    private static final class EntranceCandidates {
+        int count;
+        final double[] mouthX = new double[MAX_CACHED_ENTRANCES];
+        final double[] mouthZ = new double[MAX_CACHED_ENTRANCES];
+        final double[] cosA = new double[MAX_CACHED_ENTRANCES];
+        final double[] sinA = new double[MAX_CACHED_ENTRANCES];
+        final double[] driftSpeed = new double[MAX_CACHED_ENTRANCES];
+    }
+
     private static final class EvalResult {
         float density;
         CaveType type = CaveType.NONE;
@@ -258,6 +269,7 @@ public final class GeologicalCaveSampler {
         grid.active = true;
 
         MagmaPocketInfo pocketBuf = new MagmaPocketInfo();
+        EntranceCandidates entBuf = new EntranceCandidates();
         EvalResult evalBuf = new EvalResult();
         int minNodeWorldY = minY + BEDROCK_PROTECT_MARGIN + 1;
 
@@ -266,7 +278,7 @@ public final class GeologicalCaveSampler {
             for (int gx = 0; gx < GRID_XZ; gx++) {
                 int wx = chunkMinX + (gx << 2);
                 int colIdx = gz * GRID_XZ + gx;
-                fillCoarseColumn(wx, wz, ctx.column(gx, gz), colIdx, minNodeWorldY, pocketBuf, evalBuf, grid);
+                fillCoarseColumn(wx, wz, ctx.column(gx, gz), colIdx, minNodeWorldY, pocketBuf, entBuf, evalBuf, grid);
             }
         }
     }
@@ -279,6 +291,7 @@ public final class GeologicalCaveSampler {
             int colIdx,
             int minNodeWorldY,
             MagmaPocketInfo pocketBuf,
+            EntranceCandidates entBuf,
             EvalResult evalBuf,
             ChunkCaveGrid grid
     ) {
@@ -313,9 +326,22 @@ public final class GeologicalCaveSampler {
             pocketBuf.reset();
         }
 
+        // Hoist entrance 3x3 cell scan once per coarse column instead of repeating per Y node.
+        CaveType entType = CaveType.NONE;
+        entBuf.count = 0;
+        if (!isRiverOrLake(col.waterKind) && !isOcean(col) && !col.nearSurfaceWater && col.surfaceHeight >= seaLevel + 10.0f) {
+            entType = chooseEntranceType(karstAct, cathedralAct, volcanicAct, tectonicAct);
+            if (entType != CaveType.NONE) {
+                collectNearbyEntrances(wx, wz, entBuf);
+            }
+        }
+
         float pyroY = volcanicAct > 0.01f ? computePyroductHorizonY(wx, wz) : 0.0f;
         float cathCenterY = cathedralAct > 0.01f ? computeCathedralCenterY(wx, wz, col.surfaceHeight) : 0.0f;
         float cathHalfH = cathedralAct > 0.01f ? computeCathedralHalfHeight(wx, wz) : 0.0f;
+        float entTargetY = entBuf.count > 0
+                ? computeEntranceTargetY(entType, col.surfaceHeight, aquifer, cathCenterY, pyroY)
+                : 0.0f;
 
         for (int gy = 0; gy <= maxGy; gy++) {
             int wy = minY + (gy << 3);
@@ -326,7 +352,7 @@ public final class GeologicalCaveSampler {
             }
             evaluateNodeDensity(wx, wy, wz, col, aquifer, pyroY,
                     karstAct, cathedralAct, cathCenterY, cathHalfH, tectonicAct, grottoAct, volcanicAct,
-                    pocketBuf, evalBuf);
+                    entType, entTargetY, entBuf, pocketBuf, evalBuf);
             grid.density[base + gy] = evalBuf.density;
             grid.typeOrdinal[base + gy] = (byte) evalBuf.type.ordinal();
         }
@@ -338,8 +364,9 @@ public final class GeologicalCaveSampler {
     }
 
     /**
-     * Thread-safe trilinear block query against a populated {@link ChunkCaveGrid},
-     * enforcing exact per-block bedrock and cover-thickness protections.
+     * Convenience overload computing {@code requiredCover} automatically.
+     * For tight vertical column loops, hoist {@link #requiredCoverBlocks} once per (x, z) column
+     * and call the 7-arg overload instead.
      */
     public void sampleBlock(
             int localX,
@@ -353,10 +380,26 @@ public final class GeologicalCaveSampler {
             out.setSolid();
             return;
         }
-        int worldX = grid.chunkMinX + localX;
-        int worldZ = grid.chunkMinZ + localZ;
-        int requiredCover = requiredCoverBlocks(worldX, worldZ, col);
-        if (worldY > col.surfaceHeight - requiredCover) {
+        int requiredCover = requiredCoverBlocks(grid.chunkMinX + localX, grid.chunkMinZ + localZ, col);
+        sampleBlock(localX, worldY, localZ, requiredCover, col, grid, out);
+    }
+
+    /**
+     * Hot-path trilinear block query taking precomputed column {@code requiredCover}.
+     * Avoids repeating 3x3 entrance hashing and 2D Simplex noise across every Y level.
+     */
+    @SuppressWarnings("java:S107")
+    public void sampleBlock(
+            int localX,
+            int worldY,
+            int localZ,
+            int requiredCover,
+            ColumnContext col,
+            ChunkCaveGrid grid,
+            CaveSample out
+    ) {
+        if (!grid.active || worldY <= minY + BEDROCK_PROTECT_MARGIN || worldY > maxY
+                || worldY > col.surfaceHeight - requiredCover) {
             out.setSolid();
             return;
         }
@@ -410,7 +453,7 @@ public final class GeologicalCaveSampler {
 
         CaveType type = selectDominantCornerType(grid, i000, i100, i010, i110, i001, i101, i011, i111);
         float aquifer = interpolateAquifer(grid, ix0, ix1, iz0, iz1, tx, tz);
-        byte fill = resolveFillKind(worldX, worldY, worldZ, type, col, aquifer);
+        byte fill = resolveFillKind(grid.chunkMinX + localX, worldY, grid.chunkMinZ + localZ, type, col, aquifer);
         out.set(d, type, fill);
     }
 
@@ -446,13 +489,26 @@ public final class GeologicalCaveSampler {
         if (volcanicAct > 0.01f && col.surfaceHeight >= seaLevel + 6.0f) {
             evaluateMagmaPocket2D(worldX, worldZ, pocketBuf);
         }
+
+        EntranceCandidates entBuf = new EntranceCandidates();
+        CaveType entType = CaveType.NONE;
+        if (!isRiverOrLake(col.waterKind) && !isOcean(col) && !col.nearSurfaceWater && col.surfaceHeight >= seaLevel + 10.0f) {
+            entType = chooseEntranceType(karstAct, cathedralAct, volcanicAct, tectonicAct);
+            if (entType != CaveType.NONE) {
+                collectNearbyEntrances(worldX, worldZ, entBuf);
+            }
+        }
+
         float cathCenterY = cathedralAct > 0.01f ? computeCathedralCenterY(worldX, worldZ, col.surfaceHeight) : 0.0f;
         float cathHalfH = cathedralAct > 0.01f ? computeCathedralHalfHeight(worldX, worldZ) : 0.0f;
+        float entTargetY = entBuf.count > 0
+                ? computeEntranceTargetY(entType, col.surfaceHeight, aquifer, cathCenterY, pyroY)
+                : 0.0f;
 
         EvalResult eval = new EvalResult();
         evaluateNodeDensity(worldX, worldY, worldZ, col, aquifer, pyroY,
                 karstAct, cathedralAct, cathCenterY, cathHalfH, tectonicAct, grottoAct, volcanicAct,
-                pocketBuf, eval);
+                entType, entTargetY, entBuf, pocketBuf, eval);
         if (eval.density <= 0.0f) {
             out.setSolid();
             return;
@@ -493,7 +549,7 @@ public final class GeologicalCaveSampler {
         double pz = worldZ / ENTRANCE_CELL_SIZE;
         int ix = SeededHash.fastFloor(px);
         int iz = SeededHash.fastFloor(pz);
-        double warp = SimplexNoise.sample2D(worldX * 0.025, worldZ * 0.025, seedEntranceWarp) * 0.022;
+        double warp = SimplexNoise.sample2D(worldX * 0.025, worldZ * 0.025, seedEntranceWarp) * 0.018;
         double best = 0.0;
 
         for (int dz = -1; dz <= 1; dz++) {
@@ -508,7 +564,7 @@ public final class GeologicalCaveSampler {
                 double oz = cz + 0.22 + 0.56 * SeededHash.toUnitDouble(SeededHash.hash2D(cx, cz, seedEntranceCell ^ OFFSET_Z_SALT));
                 double ddx = px - ox;
                 double ddz = pz - oz;
-                double radiusNorm = 0.048 + 0.022 * SeededHash.toUnitDouble(SeededHash.mix64(h ^ SIZE_SALT));
+                double radiusNorm = 0.052 + 0.022 * SeededHash.toUnitDouble(SeededHash.mix64(h ^ SIZE_SALT));
                 double dist = Math.sqrt(ddx * ddx + ddz * ddz) + warp;
                 double openness = 1.0 - SeededHash.smoothstep(radiusNorm * 0.35, radiusNorm, dist);
                 if (openness > best) {
@@ -532,6 +588,39 @@ public final class GeologicalCaveSampler {
         return (info.active && info.insideLavaBowl) ? info.lavaLevelY : Integer.MIN_VALUE;
     }
 
+    private void collectNearbyEntrances(int wx, int wz, EntranceCandidates out) {
+        out.count = 0;
+        int ix = SeededHash.fastFloor(wx / ENTRANCE_CELL_SIZE);
+        int iz = SeededHash.fastFloor(wz / ENTRANCE_CELL_SIZE);
+
+        for (int dz = -1; dz <= 1; dz++) {
+            int cz = iz + dz;
+            for (int dx = -1; dx <= 1; dx++) {
+                int cx = ix + dx;
+                long h = SeededHash.hash2D(cx, cz, seedEntranceCell);
+                if (SeededHash.toUnitDouble(SeededHash.mix64(h ^ ACTIVE_SALT)) >= ENTRANCE_SPAWN_CHANCE) {
+                    continue;
+                }
+                double mouthX = (cx + 0.22 + 0.56 * SeededHash.toUnitDouble(h)) * ENTRANCE_CELL_SIZE;
+                double mouthZ = (cz + 0.22 + 0.56 * SeededHash.toUnitDouble(SeededHash.hash2D(cx, cz, seedEntranceCell ^ OFFSET_Z_SALT))) * ENTRANCE_CELL_SIZE;
+                if (Math.abs(wx - mouthX) > 64.0 || Math.abs(wz - mouthZ) > 64.0) {
+                    continue;
+                }
+                int slot = out.count;
+                if (slot >= MAX_CACHED_ENTRANCES) {
+                    return;
+                }
+                double angle = SeededHash.toUnitDouble(SeededHash.mix64(h ^ ANGLE_SALT)) * (Math.PI * 2.0);
+                out.mouthX[slot] = mouthX;
+                out.mouthZ[slot] = mouthZ;
+                out.cosA[slot] = Math.cos(angle);
+                out.sinA[slot] = Math.sin(angle);
+                out.driftSpeed[slot] = 0.28 + 0.14 * SeededHash.toUnitDouble(SeededHash.mix64(h ^ SIZE_SALT));
+                out.count = slot + 1;
+            }
+        }
+    }
+
     @SuppressWarnings("java:S107")
     private void evaluateNodeDensity(
             int wx,
@@ -547,6 +636,9 @@ public final class GeologicalCaveSampler {
             float tectonicAct,
             float grottoAct,
             float volcanicAct,
+            CaveType entType,
+            float entTargetY,
+            EntranceCandidates entBuf,
             MagmaPocketInfo pocket,
             EvalResult out
     ) {
@@ -599,18 +691,13 @@ public final class GeologicalCaveSampler {
             combined = combineDensities(combined, d);
         }
 
-        // Sloping meandering entrance shaft descending all the way to the dominant cave horizon below.
-        if (!isRiverOrLake(col.waterKind) && !isOcean(col) && !col.nearSurfaceWater && col.surfaceHeight >= seaLevel + 10.0f) {
-            CaveType targetType = chooseEntranceType(karstAct, cathedralAct, volcanicAct, tectonicAct);
-            if (targetType != CaveType.NONE) {
-                float targetY = computeEntranceTargetY(targetType, col.surfaceHeight, aquiferY, cathCenterY, pyroY);
-                float shaft = evaluateDiagonalEntranceShaft(wx, wy, wz, col.surfaceHeight, targetY);
-                if (shaft > SOLID_SENTINEL + 0.01f) {
-                    if (shaft > bestRaw && shaft > 0.0f) {
-                        bestType = targetType;
-                    }
-                    combined = combineDensities(combined, shaft);
+        if (entBuf.count > 0) {
+            float shaft = evaluateDiagonalEntranceShaft(wx, wy, wz, col.surfaceHeight, entTargetY, entBuf);
+            if (shaft > SOLID_SENTINEL + 0.01f) {
+                if (shaft > bestRaw && shaft > 0.0f) {
+                    bestType = entType;
                 }
+                combined = combineDensities(combined, shaft);
             }
         }
 
@@ -618,7 +705,14 @@ public final class GeologicalCaveSampler {
         out.type = out.density > 0.0f ? bestType : CaveType.NONE;
     }
 
-    private float evaluateDiagonalEntranceShaft(int wx, int wy, int wz, float surfaceHeight, float targetY) {
+    private static float evaluateDiagonalEntranceShaft(
+            int wx,
+            int wy,
+            int wz,
+            float surfaceHeight,
+            float targetY,
+            EntranceCandidates entBuf
+    ) {
         if (wy > surfaceHeight + 2.0f || wy < targetY - 6.0f) {
             return SOLID_SENTINEL;
         }
@@ -627,44 +721,26 @@ public final class GeologicalCaveSampler {
             return SOLID_SENTINEL;
         }
 
-        double px = wx / ENTRANCE_CELL_SIZE;
-        double pz = wz / ENTRANCE_CELL_SIZE;
-        int ix = SeededHash.fastFloor(px);
-        int iz = SeededHash.fastFloor(pz);
+        // Stay straight and wide through the upper 10 blocks so the mouth never clips the LAND_COVER=8 roof.
+        double driftDist = Math.max(0.0, drop - 10.0);
+        double wobbleAmp = 2.0 * SeededHash.smoothstep(10.0, 28.0, drop);
+        double wobbleSin = Math.sin(drop * 0.07) * wobbleAmp;
+        double wobbleCos = Math.cos(drop * 0.07) * wobbleAmp;
+        double mouthFlare = (1.0 - SeededHash.smoothstep(0.0, 16.0, drop)) * 4.5;
+        double footFlare = (1.0 - SeededHash.smoothstep(0.0, 12.0, Math.abs(wy - targetY))) * 3.5;
+        double radius = 6.8 + mouthFlare + footFlare;
+
         float best = SOLID_SENTINEL;
-
-        for (int dz = -1; dz <= 1; dz++) {
-            int cz = iz + dz;
-            for (int dx = -1; dx <= 1; dx++) {
-                int cx = ix + dx;
-                long h = SeededHash.hash2D(cx, cz, seedEntranceCell);
-                if (SeededHash.toUnitDouble(SeededHash.mix64(h ^ ACTIVE_SALT)) >= ENTRANCE_SPAWN_CHANCE) {
-                    continue;
-                }
-                double mouthX = (cx + 0.22 + 0.56 * SeededHash.toUnitDouble(h)) * ENTRANCE_CELL_SIZE;
-                double mouthZ = (cz + 0.22 + 0.56 * SeededHash.toUnitDouble(SeededHash.hash2D(cx, cz, seedEntranceCell ^ OFFSET_Z_SALT))) * ENTRANCE_CELL_SIZE;
-                if (Math.abs(wx - mouthX) > 64.0 || Math.abs(wz - mouthZ) > 64.0) {
-                    continue;
-                }
-
-                double angle = SeededHash.toUnitDouble(SeededHash.mix64(h ^ ANGLE_SALT)) * (Math.PI * 2.0);
-                double driftSpeed = 0.30 + 0.14 * SeededHash.toUnitDouble(SeededHash.mix64(h ^ SIZE_SALT));
-                double drift = Math.min(36.0, drop * driftSpeed);
-                double curX = mouthX + Math.cos(angle) * drift + Math.sin(drop * 0.08) * 3.5;
-                double curZ = mouthZ + Math.sin(angle) * drift + Math.cos(drop * 0.08) * 3.5;
-
-                double ox = wx - curX;
-                double oz = wz - curZ;
-                double dist = Math.sqrt(ox * ox + oz * oz);
-
-                // Wider bell at surface mouth and landing vestibule, continuous ~6.5m slope in between.
-                double mouthFlare = (1.0 - SeededHash.smoothstep(0.0, 14.0, drop)) * 4.5;
-                double footFlare = (1.0 - SeededHash.smoothstep(0.0, 12.0, Math.abs(wy - targetY))) * 3.2;
-                double radius = 6.5 + mouthFlare + footFlare;
-                float sdf = (float) Math.clamp((radius - dist) / 8.0, -DENSITY_LIMIT, DENSITY_LIMIT);
-                if (sdf > best) {
-                    best = sdf;
-                }
+        for (int i = 0; i < entBuf.count; i++) {
+            double drift = Math.min(34.0, driftDist * entBuf.driftSpeed[i]);
+            double curX = entBuf.mouthX[i] + entBuf.cosA[i] * drift + wobbleSin;
+            double curZ = entBuf.mouthZ[i] + entBuf.sinA[i] * drift + wobbleCos;
+            double ox = wx - curX;
+            double oz = wz - curZ;
+            double dist = Math.sqrt(ox * ox + oz * oz);
+            float sdf = (float) Math.clamp((radius - dist) / 8.0, -DENSITY_LIMIT, DENSITY_LIMIT);
+            if (sdf > best) {
+                best = sdf;
             }
         }
         return best;
@@ -703,10 +779,6 @@ public final class GeologicalCaveSampler {
         return CaveType.NONE;
     }
 
-    /**
-     * Phreatic upper oval dissolved along bedding planes combined smoothly with an entrenched
-     * vadose lower canyon carrying the underground river (classic keyhole passage silhouette).
-     */
     private float evaluateKarstKeyhole(int wx, int wy, int wz, float aquiferY, float activity) {
         double yEnv = SeededHash.smoothstep(-42.0, -30.0, wy) * SeededHash.smoothstep(78.0, 56.0, wy);
         if (yEnv <= 0.0) {
@@ -744,14 +816,14 @@ public final class GeologicalCaveSampler {
         double ca = SimplexNoise.sample3D(wx / 125.0, wy / 95.0, wz / 125.0, seedCathA);
         double cb = SimplexNoise.sample3D(wx / 56.0, wy / 52.0, wz / 56.0, seedCathB);
 
-        // Bedding-plane strata ledges and floor breakdown talus undulations.
         double strata = Math.sin((wy + ca * 6.0) * (Math.PI * 2.0 / 16.0)) * 0.045;
         double breakdown = SeededHash.smoothstep(-0.45, -1.0, dyRel) * (0.14 + 0.12 * cb);
         double cavern = (ca * 0.80 + cb * 0.20 + strata - breakdown) - 0.09;
 
+        // Slightly broader column spacing and radius yields sturdy 4-10 block pillars instead of thin shards.
         double flare = 1.0 + 0.55 * (dyRel * dyRel);
-        double pVal = Math.abs(SimplexNoise.sample3D(wx / 36.0, wy / 200.0, wz / 36.0, seedCathPillar));
-        double pillar = Math.max(0.0, 0.115 * flare - pVal) * 4.5;
+        double pVal = Math.abs(SimplexNoise.sample3D(wx / 44.0, wy / 220.0, wz / 44.0, seedCathPillar));
+        double pillar = Math.max(0.0, 0.138 * flare - pVal) * 4.8;
         return (float) applyEnv(cavern - pillar, env, ENV_PENALTY);
     }
 
@@ -788,7 +860,6 @@ public final class GeologicalCaveSampler {
         double levelEnv = SeededHash.smoothstep(0.24, 0.68, levelWave);
         double gallery = applyEnv((0.265 - Math.sqrt(ta * ta + tb * tb)) * 2.0, levelEnv * env, TECTONIC_ENV_PENALTY);
 
-        // Anisotropic fault-plane coordinate stretched along tectonic strike azimuth (~37 deg).
         double sx = (0.80 * wx + 0.60 * wz) / 290.0;
         double sz = (-0.60 * wx + 0.80 * wz) / 92.0;
         float stress = Math.clamp((col.plateConvergence + col.plateTransform * 0.85f) * 1.4f, 0.0f, 1.0f);
@@ -800,9 +871,6 @@ public final class GeologicalCaveSampler {
         return (float) Math.max(gallery, fissure);
     }
 
-    /**
-     * Flank-margin flattened globular mixing-zone chambers paired with submerged sea tubes.
-     */
     private float evaluateFloodedGrotto(int wx, int wy, int wz, float activity) {
         double env = SeededHash.smoothstep(-40.0, -28.0, wy) * activity;
         if (env <= 0.0) {
@@ -818,10 +886,6 @@ public final class GeologicalCaveSampler {
         return (float) applyEnv(Math.max(tube, mixingLens), env, ENV_PENALTY);
     }
 
-    /**
-     * Flat-floored arched pyroducts (lava tubes) following a gently sloping horizon,
-     * paired with deep mantle magma chambers and sealed cellular magma bowls.
-     */
     @SuppressWarnings("java:S107")
     private float evaluateVolcanicMagma(
             int wx,
@@ -833,7 +897,6 @@ public final class GeologicalCaveSampler {
             float activity
     ) {
         double env = activity;
-        // Beneath oceans (BASALT_VOLCANIC crust), confine magma below a solid basalt cap separating ocean water caves.
         if (surfaceHeight < seaLevel + 6.0f) {
             env *= SeededHash.smoothstep(-46.0, -56.0, wy);
         }
@@ -844,19 +907,20 @@ public final class GeologicalCaveSampler {
         double va = SimplexNoise.sample3D(wx / 110.0, wy / 72.0, wz / 110.0, seedVolcA);
         double vb = SimplexNoise.sample3D(wx / 98.0, wy / 66.0, wz / 98.0, seedVolcB);
 
-        double dyPyro = (wy - pyroY) / 10.0;
+        // Broader horizontal continuity produces longer arched lava tubes instead of sparse circular dots.
+        double dyPyro = (wy - pyroY) / 11.5;
         double floorCut = Math.max(0.0, -0.35 - dyPyro) * 2.4;
-        double archY = Math.max(0.0, dyPyro) * 0.55;
-        double pyroArch = (0.28 - Math.sqrt(va * va + archY * archY)) * 1.65 - floorCut;
-        double pyroEnv = SeededHash.smoothstep(-0.35, 0.05, vb) * SeededHash.smoothstep(0.95, 0.45, Math.abs(dyPyro));
+        double archY = Math.max(0.0, dyPyro) * 0.52;
+        double pyroArch = (0.31 - Math.sqrt(va * va + archY * archY)) * 1.65 - floorCut;
+        double pyroEnv = SeededHash.smoothstep(-0.55, -0.05, vb) * SeededHash.smoothstep(0.98, 0.45, Math.abs(dyPyro));
         double pyroTube = applyEnv(pyroArch, pyroEnv, ENV_PENALTY);
 
         if (pocket.active && wy <= pocket.lavaLevelY + 2 && pocket.lavaRimSeal > 0.0f && !pocket.insideLavaBowl) {
-            pyroTube -= pocket.lavaRimSeal * 0.90;
+            pyroTube -= pocket.lavaRimSeal * 1.05;
         }
 
         double deepBoost = SeededHash.smoothstep(-32.0, -82.0, wy);
-        double chamber = ((va * 0.80 + vb * 0.20) - (0.65 - 0.22 * deepBoost)) * 1.15;
+        double chamber = ((va * 0.80 + vb * 0.20) - (0.64 - 0.22 * deepBoost)) * 1.15;
         double d = applyEnv(Math.max(pyroTube, chamber), env, ENV_PENALTY);
 
         if (pocket.active && surfaceHeight >= seaLevel + 6.0f) {
@@ -895,9 +959,9 @@ public final class GeologicalCaveSampler {
         float normR = (float) (dist / radiusXZ);
 
         out.active = true;
-        out.insideLavaBowl = normR <= 0.88f;
-        out.lavaRimSeal = (float) SeededHash.smoothstep(0.84, 1.05, normR)
-                * (1.0f - (float) SeededHash.smoothstep(1.05, 1.32, normR));
+        out.insideLavaBowl = normR <= 0.90f;
+        out.lavaRimSeal = (float) SeededHash.smoothstep(0.82, 0.98, normR)
+                * (1.0f - (float) SeededHash.smoothstep(1.06, 1.32, normR));
         out.lavaLevelY = lavaY;
         out.normR = normR;
     }
