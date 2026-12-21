@@ -6,9 +6,9 @@ import com.entityexep.entitys_worldgen.core.math.SimplexNoise.FractalSpec;
 
 /**
  * Stateless, thread-safe, C-infinity smooth infinite tectonic plate model.
- * Uses multi-octave curved coordinate warping and symmetric pairwise interactions (i < j)
- * across the 3x3 Voronoi neighborhood so NO nearest-plate discontinuity cracks or cutoff
- * arcs appear on ocean floors, subduction trenches, or triple junctions.
+ * Uses multi-octave curved coordinate warping, symmetric pairwise interactions (i < j),
+ * and soft C-infinity rock-province weights derived directly from {@code wn[k]} so
+ * geological caves pinch off organically across plate boundaries.
  */
 public final class TectonicPlateField {
 
@@ -78,6 +78,10 @@ public final class TectonicPlateField {
         public double subductionTrench;
         public double geothermalHeat;
         public double hotspotMask;
+        public double karstWeight;
+        public double graniteWeight;
+        public double sedimentaryWeight;
+        public double basaltWeight;
         public RockProvince rockProvince = RockProvince.GRANITE_SHIELD;
     }
 
@@ -101,7 +105,7 @@ public final class TectonicPlateField {
         out.geothermalHeat = SeededHash.clamp01(
                 out.subductionArc * 1.15 + out.divergence * 0.60 + hotspot * 0.95
         );
-        out.rockProvince = resolveProvince(out, nearestIdx);
+        computeProvinceWeightsAndDominant(out);
     }
 
     private int populateNeighborhood(double px, double pz, int ix, int iz, Scratch out) {
@@ -248,17 +252,49 @@ public final class TectonicPlateField {
         return best;
     }
 
-    private RockProvince resolveProvince(Scratch out, int nearestIdx) {
-        if (out.geothermalHeat > 0.50 || out.crust < 0.28) {
-            return RockProvince.BASALT_VOLCANIC;
+    private void computeProvinceWeightsAndDominant(Scratch out) {
+        double karst = 0.0;
+        double granite = 0.0;
+        double sed = 0.0;
+
+        for (int k = 0; k < 9; k++) {
+            double wk = out.wn[k];
+            if (wk <= WEIGHT_EPSILON) {
+                continue;
+            }
+            double roll = SeededHash.toUnitDouble(out.provHash[k]);
+            if (roll < 0.34) {
+                karst += wk;
+            } else if (roll < 0.68) {
+                granite += wk;
+            } else {
+                sed += wk;
+            }
         }
-        double roll = SeededHash.toUnitDouble(out.provHash[nearestIdx]);
-        if (roll < 0.34) {
-            return RockProvince.LIMESTONE_KARST;
+
+        double geoBasalt = SeededHash.smoothstep(0.40, 0.56, out.geothermalHeat);
+        double oceanBasalt = 1.0 - SeededHash.smoothstep(0.22, 0.38, out.crust);
+        double basalt = Math.max(geoBasalt, oceanBasalt);
+        double landRemain = 1.0 - basalt;
+
+        out.karstWeight = karst * landRemain;
+        out.graniteWeight = granite * landRemain;
+        out.sedimentaryWeight = sed * landRemain;
+        out.basaltWeight = basalt;
+
+        RockProvince dom = RockProvince.GRANITE_SHIELD;
+        double best = out.graniteWeight;
+        if (out.karstWeight > best) {
+            best = out.karstWeight;
+            dom = RockProvince.LIMESTONE_KARST;
         }
-        if (roll < 0.68) {
-            return RockProvince.GRANITE_SHIELD;
+        if (out.sedimentaryWeight > best) {
+            best = out.sedimentaryWeight;
+            dom = RockProvince.SEDIMENTARY_BASIN;
         }
-        return RockProvince.SEDIMENTARY_BASIN;
+        if (out.basaltWeight >= best) {
+            dom = RockProvince.BASALT_VOLCANIC;
+        }
+        out.rockProvince = dom;
     }
 }

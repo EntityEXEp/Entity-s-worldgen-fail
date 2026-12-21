@@ -14,13 +14,9 @@ import com.entityexep.entitys_worldgen.core.math.SimplexNoise.FractalSpec;
 import com.entityexep.entitys_worldgen.core.tile.TileKey;
 
 /**
- * Thread-safe 1:1 block-resolution terrain facade combining:
- * - A 4-slot caller-local tile cache and reusable river accumulator inside {@link Scratch}
- * - Exact macro terrain, varied mountain archetypes, and mega-landmarks
- * - Cross-tile seamlessly interpolated FastScape / thermal erosion deltas
- * - Organic 4-neighbor lakes and flush river channels whose water level is sampled bilinearly
- *   at the projected centerline and actual channel rims so water stays flat across the width
- *   and follows the slope smoothly from t=0 to t=1
+ * Thread-safe 1:1 block-resolution terrain facade combining macro terrain,
+ * mega-landmarks, cross-tile erosion deltas, lakes, and flush river channels.
+ * Propagates continuous tectonic rock-province weights into {@link SurfaceColumn}.
  */
 public final class WorldTerrainSampler {
 
@@ -165,9 +161,15 @@ public final class WorldTerrainSampler {
         out.moisture = macro.moisture();
         out.continentalness = macro.continentalness();
         out.mountainBelt = macro.mountainBelt();
+        out.plateConvergence = macro.plateConvergence();
+        out.plateTransform = macro.plateTransform();
         out.geothermalHeat = macro.geothermalHeat();
         out.volcanicMask = macro.volcanicMask();
         out.crystalMask = macro.crystalMask();
+        out.karstWeight = macro.karstWeight();
+        out.graniteWeight = macro.graniteWeight();
+        out.sedimentaryWeight = macro.sedimentaryWeight();
+        out.basaltWeight = macro.basaltWeight();
         out.rockProvince = macro.rockProvince();
         out.biome = macro.biome();
         out.waterKind = HydroTileData.WATER_DRY;
@@ -269,8 +271,8 @@ public final class WorldTerrainSampler {
                 if (tile.waterKind[idx] != HydroTileData.WATER_LAKE) {
                     continue;
                 }
-                float cdx = cx * step - blockX;
-                float cdz = cz * step - blockZ;
+                float cdx = (float) cx * step - blockX;
+                float cdz = (float) cz * step - blockZ;
                 float distSq = cdx * cdx + cdz * cdz;
                 if (distSq < bestDistSq) {
                     bestDistSq = distSq;
@@ -319,7 +321,6 @@ public final class WorldTerrainSampler {
         float flux = blend.weightedFlux * invW;
         float lowlandT = blend.weightedLowlandT * invW;
 
-        // Water level is uniform across the entire cross-section (sampled on un-meandered centerline + rims).
         boolean nearSea = blend.bestWaterY <= sea + LOW_WATER_SNAP_MARGIN;
         float waterY = nearSea ? sea : (float) Math.floor(blend.bestWaterY);
 
@@ -412,8 +413,8 @@ public final class WorldTerrainSampler {
 
         float vx = tile.flowDirX[idx];
         float vz = tile.flowDirZ[idx];
-        float startX = cx * step;
-        float startZ = cz * step;
+        float startX = (float) cx * step;
+        float startZ = (float) cz * step;
         float segDx = vx * step;
         float segDz = vz * step;
         float segLenSq = segDx * segDx + segDz * segDz;
@@ -489,7 +490,7 @@ public final class WorldTerrainSampler {
         float leftH = sampleTileHeightBilinear(baseProjX - vz * rimOffset, baseProjZ + vx * rimOffset, scratch);
         float rightH = sampleTileHeightBilinear(baseProjX + vz * rimOffset, baseProjZ - vx * rimOffset, scratch);
         float bankFloor = Math.min(centerH, Math.min(leftH, rightH));
-        return Math.max(sea, Math.min(ws0, bankFloor));
+        return Math.clamp(bankFloor, sea, Math.max(sea, ws0));
     }
 
     private static float smoothMin(float a, float b, float k) {

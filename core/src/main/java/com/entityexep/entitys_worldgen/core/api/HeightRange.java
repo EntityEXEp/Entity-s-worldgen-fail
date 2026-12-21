@@ -36,14 +36,14 @@ public record HeightRange(int minY, int height, int seaLevel) {
     }
 
     /**
-     * Default v1.0.0 extended Overworld: -128..511 (40 sections, sea level 63).
+     * Abyssal extended Overworld: -256..511 (768 blocks, 48 sections, sea level 63).
      */
     public static HeightRange extendedDefault() {
-        return new HeightRange(-128, 640, 63);
+        return new HeightRange(-256, 768, 63);
     }
 
     /**
-     * Vanilla-height compatibility range: -64..319 (24 sections, sea level 63).
+     * Vanilla-height compatibility range: -64..319 (384 blocks, 24 sections, sea level 63).
      */
     public static HeightRange vanillaLite() {
         return new HeightRange(-64, 384, 63);

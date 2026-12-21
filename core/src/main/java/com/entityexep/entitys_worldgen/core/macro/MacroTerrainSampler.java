@@ -11,15 +11,16 @@ import com.entityexep.entitys_worldgen.core.math.SimplexNoise.FractalSpec;
 import com.entityexep.entitys_worldgen.core.math.SimplexNoise.GradResult;
 
 /**
- * Terrain Engine v6.1:
- * - Cohesive Airy-inspired continents with balanced ~50% ocean share
- * - Uplifted mountain-belt basements so inter-ridge valleys drain outward instead of flooding
- *   into giant enclosed inland lakes
- * - 4 smoothly blended geological mountain archetypes (alpine horns/aretes, open folded chains,
- *   terraced plateaus/tepui, and rock-province dome/karst spire accents)
- * - Keeps unfinished crystal hollow anomaly safely inland away from sandy beaches
+ * Terrain Engine v6.4:
+ * - Steeper continental slope reaches true Deep Ocean depths reliably off coasts
+ * - Stretched climate contrast unlocks 5 balanced lowland biomes (meadows, birch valleys,
+ *   ancient pine forests, savanna steppes, and arid dunes)
+ * - Suppresses unfinished volcanic caldera / crystal hollow surface patches until Phase 5
  */
 public final class MacroTerrainSampler {
+
+    private static final double MAX_OCEAN_REF_DEPTH = 185.0;
+    private static final double CLIMATE_CONTRAST = 1.85;
 
     private final long worldSeed;
     private final WorldPresetConfig config;
@@ -60,6 +61,7 @@ public final class MacroTerrainSampler {
     private final double landBias;
     private final double availableAbove;
     private final double availableBelow;
+    private final double oceanScaleRef;
 
     public MacroTerrainSampler(long worldSeed, WorldPresetConfig config) {
         this.worldSeed = worldSeed;
@@ -107,6 +109,7 @@ public final class MacroTerrainSampler {
         this.landBias = (config.landFraction() - 0.50) * 0.36 - 0.045;
         this.availableAbove = (range.maxBlockY() - 12.0) - range.seaLevel();
         this.availableBelow = range.seaLevel() - (range.minY() + 18.0);
+        this.oceanScaleRef = Math.min(availableBelow, MAX_OCEAN_REF_DEPTH) / 173.0;
     }
 
     public long worldSeed() {
@@ -195,7 +198,7 @@ public final class MacroTerrainSampler {
 
         double volcanicMask = evaluateVolcanicMask(worldX, worldZ, p, height, sea);
         double crystalMask = evaluateCrystalMask(worldX, worldZ, continentalness, elevRatio, scratch);
-        BiomeId biome = selectBiome(height, sea, oceanDepth, scratch.belt, temperature, moisture, volcanicMask, crystalMask);
+        BiomeId biome = selectBiome(height, sea, oceanDepth, scratch.belt, temperature, moisture);
 
         return new MacroSample(
                 (float) height,
@@ -213,7 +216,11 @@ public final class MacroTerrainSampler {
                 (float) volcanicMask,
                 (float) crystalMask,
                 p.rockProvince,
-                biome
+                biome,
+                (float) p.karstWeight,
+                (float) p.graniteWeight,
+                (float) p.sedimentaryWeight,
+                (float) p.basaltWeight
         );
     }
 
@@ -258,11 +265,12 @@ public final class MacroTerrainSampler {
             double detail
     ) {
         double d = Math.max(0.0, -continentalness);
-        double depthScale = config.oceanDepthScale() * (availableBelow / 173.0);
+        double depthScale = config.oceanDepthScale() * oceanScaleRef;
 
-        double shelf = SeededHash.smoothstep(0.0, 0.14, d) * 16.0;
-        double slopeDrop = SeededHash.smoothstep(0.10, 0.36, d) * 58.0;
-        double abyss = SeededHash.smoothstep(0.30, 0.72, d) * 42.0;
+        // Faster shelf-to-slope transition reaches real Deep Ocean basins reliably off coastlines.
+        double shelf = SeededHash.smoothstep(0.0, 0.08, d) * 14.0;
+        double slopeDrop = SeededHash.smoothstep(0.05, 0.25, d) * 68.0;
+        double abyss = SeededHash.smoothstep(0.22, 0.65, d) * 38.0;
 
         double trenchAmp = 88.0 * (1.0 - 0.30 * archipelagoFactor);
         double trench = p.subductionTrench * SeededHash.smoothstep(0.08, 0.28, d) * passMod * trenchAmp;
@@ -294,14 +302,15 @@ public final class MacroTerrainSampler {
         SimplexNoise.erodedFbm2D(worldX, worldZ, seedMassif, specMassif, damping * 1.15, scratch.gradTmp, scratch.massifGrad);
         SimplexNoise.erodedRidged2D(worldX, worldZ, seedRidge, specRidge, damping, scratch.gradTmp, scratch.ridgeGrad);
 
+        double rawMassif = scratch.massifGrad.value;
+        double massifSign = rawMassif >= 0.0 ? 1.0 : -1.0;
         double plainsVal = scratch.plainsGrad.value * 0.5 + 0.5;
-        double massifVal = SeededHash.clamp01(Math.abs(scratch.massifGrad.value));
+        double massifVal = SeededHash.clamp01(Math.abs(rawMassif));
         double ridgeVal = scratch.ridgeGrad.value;
 
         double baseLand = inland * 14.0 + interior * 20.0 + (plainsVal - 0.36) * (10.0 + inland * 24.0);
         double piedmont = SeededHash.smootherstep(0.14, 0.52, uplift) * inland;
         double footWeight = 52.0 * piedmont;
-        // Uplifted tectonic basement keeps mountain valleys elevated so rivers drain outward instead of flooding bowls.
         double upliftPedestal = 68.0 * belt;
         double peakWeight = 305.0 * belt;
 
@@ -318,13 +327,13 @@ public final class MacroTerrainSampler {
         if (applyGullies && config.erosionStrength() > 0.0) {
             double gullyMask = SeededHash.smootherstep(0.30, 0.66, uplift) * inland;
             if (gullyMask > 0.01) {
-                double slopeDx = (scratch.ridgeGrad.dx * peakWeight * 0.50
-                        + scratch.massifGrad.dx * peakWeight * 0.50
-                        + scratch.ridgeGrad.dx * footWeight * 0.45
+                double massifDx = scratch.massifGrad.dx * massifSign;
+                double massifDz = scratch.massifGrad.dz * massifSign;
+                double slopeDx = (scratch.ridgeGrad.dx * (peakWeight * 0.50 + footWeight * 0.45)
+                        + massifDx * (peakWeight * 0.50 + footWeight * 0.55)
                         + scratch.plainsGrad.dx * (10.0 + inland * 12.0)) * heightScale;
-                double slopeDz = (scratch.ridgeGrad.dz * peakWeight * 0.50
-                        + scratch.massifGrad.dz * peakWeight * 0.50
-                        + scratch.ridgeGrad.dz * footWeight * 0.45
+                double slopeDz = (scratch.ridgeGrad.dz * (peakWeight * 0.50 + footWeight * 0.45)
+                        + massifDz * (peakWeight * 0.50 + footWeight * 0.55)
                         + scratch.plainsGrad.dz * (10.0 + inland * 12.0)) * heightScale;
 
                 double strength = (5.0 + 12.0 * belt) * config.erosionStrength() * gullyMask * heightScale;
@@ -348,16 +357,13 @@ public final class MacroTerrainSampler {
         double wPlateau = SeededHash.smoothstep(0.62, 0.82, archRaw);
         double wFolded = Math.max(0.0, 1.0 - wAlpine - wPlateau);
 
-        // 1. Sharp alpine horns and aretes.
         double ridgeProfile = SeededHash.smoothstep(0.06, 1.0, ridgeVal) * Math.pow(ridgeVal, 1.25);
         double alpineShape = massifVal * 0.42 + ridgeProfile * 0.58;
 
-        // 2. Open folded ridge chains (raised trough floor prevents closed mountain bowls).
         double foldPhase = (worldX * 0.0026 + worldZ * 0.0018) + warpSignal * 1.65;
         double foldWave = Math.pow(1.0 - Math.abs(Math.sin(foldPhase)), 1.05);
         double foldedShape = (0.32 + 0.68 * foldWave) * (0.58 + 0.42 * massifVal);
 
-        // 3. Terraced high plateaus / tepui mesas.
         double base = SeededHash.clamp01(massifVal * 0.65 + ridgeVal * 0.35);
         double plateauShape = SeededHash.smoothstep(0.20, 0.46, base) * 0.48
                 + SeededHash.smoothstep(0.58, 0.82, base) * 0.36;
@@ -408,13 +414,14 @@ public final class MacroTerrainSampler {
 
     private double sampleTemperature(double worldX, double worldZ, double elevRatio) {
         double raw = SimplexNoise.fbm2D(worldX, worldZ, seedTemp, specClimate);
-        return SeededHash.clamp01(raw * 0.5 + 0.5 - elevRatio * 0.85);
+        double stretched = Math.clamp((raw * 0.5) * CLIMATE_CONTRAST + 0.5, 0.0, 1.0);
+        return SeededHash.clamp01(stretched - elevRatio * 0.85);
     }
 
     private double sampleMoisture(double worldX, double worldZ) {
         double ratio = config.temperatureScaleBlocks() / config.moistureScaleBlocks();
         double raw = SimplexNoise.fbm2D(worldX * ratio, worldZ * ratio, seedMoist, specClimate);
-        return SeededHash.clamp01(raw * 0.5 + 0.5);
+        return SeededHash.clamp01((raw * 0.5) * CLIMATE_CONTRAST + 0.5);
     }
 
     private double evaluateVolcanicMask(
@@ -456,27 +463,19 @@ public final class MacroTerrainSampler {
         return 1.0 - SeededHash.smoothstep(0.06, 0.13, scratch.cell.f1 + organic);
     }
 
-    @SuppressWarnings("java:S107")
     private BiomeId selectBiome(
             double height,
             double sea,
             double oceanDepth,
             double belt,
             double temperature,
-            double moisture,
-            double volcanicMask,
-            double crystalMask
+            double moisture
     ) {
         if (height < sea) {
             return selectOceanBiome(oceanDepth, temperature);
         }
         double elevRatio = (height - sea) / Math.max(1.0, availableAbove);
-        if (crystalMask > 0.45) {
-            return BiomeId.PRISMATIC_CRYSTAL_HOLLOW;
-        }
-        if (volcanicMask > 0.42) {
-            return BiomeId.VOLCANIC_CALDERA;
-        }
+        // Unfinished VOLCANIC_CALDERA and PRISMATIC_CRYSTAL_HOLLOW are withheld until Phase 5's overhaul.
         if (elevRatio > 0.50 || (elevRatio > 0.36 && temperature < 0.30)) {
             return BiomeId.GLACIAL_PEAKS;
         }
@@ -486,18 +485,28 @@ public final class MacroTerrainSampler {
         if (elevRatio > 0.14 && moisture < 0.46) {
             return BiomeId.KARST_HIGHLANDS;
         }
-        return moisture > 0.50 ? BiomeId.ANCIENT_PINE_FOREST : BiomeId.TEMPERATE_MEADOW_VALLEY;
+        if (temperature > 0.64 && moisture < 0.38) {
+            return BiomeId.ARID_DESERT_DUNES;
+        }
+        if (temperature > 0.54 && moisture < 0.52) {
+            return BiomeId.SAVANNA_STEPPE;
+        }
+        if (temperature > 0.44 && moisture > 0.54) {
+            return BiomeId.SUNLIT_BIRCH_VALLEY;
+        }
+        return (temperature <= 0.44 && moisture > 0.48)
+                ? BiomeId.ANCIENT_PINE_FOREST
+                : BiomeId.TEMPERATE_MEADOW_VALLEY;
     }
 
     private BiomeId selectOceanBiome(double oceanDepth, double temperature) {
-        double scale = availableBelow / 173.0;
-        if (oceanDepth > 76.0 * scale) {
+        if (oceanDepth > 76.0 * oceanScaleRef) {
             return BiomeId.OCEAN_TRENCH;
         }
-        if (oceanDepth > 32.0 * scale) {
+        if (oceanDepth > 32.0 * oceanScaleRef) {
             return BiomeId.DEEP_OCEAN;
         }
-        if (oceanDepth <= 14.0 * scale && temperature > 0.58) {
+        if (oceanDepth <= 14.0 * oceanScaleRef && temperature > 0.58) {
             return BiomeId.CORAL_REEF_SHALLOWS;
         }
         return BiomeId.OCEAN_SHELF;

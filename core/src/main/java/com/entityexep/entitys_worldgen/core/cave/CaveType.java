@@ -1,15 +1,21 @@
 package com.entityexep.entitys_worldgen.core.cave;
 
 /**
- * Geological 3D cave system archetypes generated inside the pure Java :core engine.
+ * Distinct interconnected 3D cave biome and morphology archetypes in :core.
+ * Each archetype pairs a distinct real-world speleogenetic geometry with cohesive
+ * floor, wall, and ceiling strata palettes.
  */
 public enum CaveType {
     NONE(0x2B2D30),
     KARST_RIVER(0x3DB2E0),
-    MOUNTAIN_CATHEDRAL(0xC9A25D),
-    TECTONIC_GALLERY(0x8C96A6),
-    FLOODED_GROTTO(0x1E6FA8),
-    VOLCANIC_MAGMA(0xE85D2A);
+    HYPOGENE_MAZE(0xA663E6),
+    SANDSTONE_CANYON(0xD98245),
+    LUSH_CENOTE(0x5BB85D),
+    GRAND_CATHEDRAL(0xD1B878),
+    GLACIAL_CONDUIT(0x74C9F5),
+    TECTONIC_FISSURE(0x9BA3B0),
+    VOLCANIC_PYRODUCT(0xE8632A),
+    FLOODED_GROTTO(0x1E6FA8);
 
     private static final CaveType[] VALUES = values();
 

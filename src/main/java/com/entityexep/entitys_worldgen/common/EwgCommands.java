@@ -19,7 +19,7 @@ import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import java.util.Locale;
 
 /**
- * Registers the /ewg diagnostic command for inspecting terrain telemetry and cache usage in-game.
+ * Registers the /ewg diagnostic command with split hot-chunk vs cold-tile telemetry.
  */
 @EventBusSubscriber(modid = EntitysWorldgen.MODID)
 public final class EwgCommands {
@@ -56,14 +56,17 @@ public final class EwgCommands {
         double maxMb = cache.maxBytes() / (1024.0 * 1024.0);
 
         String message = String.format(Locale.ROOT,
-                "EWG [%s] @ (%d, %d) | biome=%s | rock=%s | baseY=%.1f surfY=%.1f waterY=%.1f | "
-                        + "cont=%.2f belt=%.2f geo=%.2f | Q=%.0f dir=(%.2f, %.2f) | "
-                        + "chunks=%d (last=%.2fms avg=%.2fms) | cache=%.2f/%.0fMB (tiles=%d hits=%d misses=%d evict=%d)",
+                "EWG [%s] @ (%d, %d) | biome=%s | rock=%s (k=%.2f g=%.2f s=%.2f b=%.2f) | "
+                        + "baseY=%.1f surfY=%.1f waterY=%.1f | cont=%.2f belt=%.2f geo=%.2f | Q=%.0f | "
+                        + "chunks=%d | hot=%d (last=%.2fms avg=%.2fms) | coldTile=%d (avg=%.1fms) | "
+                        + "cache=%.2f/%.0fMB (tiles=%d hits=%d misses=%d evict=%d)",
                 generator.presetId(), pos.getX(), pos.getZ(), col.biome, col.rockProvince,
+                col.karstWeight, col.graniteWeight, col.sedimentaryWeight, col.basaltWeight,
                 col.baseHeight, col.surfaceHeight, col.waterSurface,
-                col.continentalness, col.mountainBelt, col.geothermalHeat,
-                col.flowFlux, col.flowDirX, col.flowDirZ,
-                generator.generatedChunkCount(), generator.lastChunkMs(), generator.averageChunkMs(),
+                col.continentalness, col.mountainBelt, col.geothermalHeat, col.flowFlux,
+                generator.generatedChunkCount(),
+                generator.hotChunkCount(), generator.lastHotChunkMs(), generator.averageHotChunkMs(),
+                generator.coldTileChunkCount(), generator.averageColdTileChunkMs(),
                 usedMb, maxMb, cache.entryCount(), cache.hits(), cache.misses(), cache.evictions()
         );
         source.sendSuccess(() -> Component.literal(message), false);

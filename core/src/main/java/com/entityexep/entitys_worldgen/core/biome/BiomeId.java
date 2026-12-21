@@ -1,8 +1,8 @@
 package com.entityexep.entitys_worldgen.core.biome;
 
 /**
- * Core biome identifiers (Vertical Slice set plus ocean bathymetry zones).
- * Expanded to the full v1.0.0 roster in Phase 5 after terrain shaping is locked.
+ * Core biome identifiers including ocean bathymetry zones and lowland climate diversity.
+ * Expanded to the full 22-26+ custom JSON biome roster in Phase 5.
  */
 public enum BiomeId {
     OCEAN_TRENCH(0x0B1E3D),
@@ -11,7 +11,10 @@ public enum BiomeId {
     CORAL_REEF_SHALLOWS(0x2E9EB3),
 
     TEMPERATE_MEADOW_VALLEY(0x6FAF4E),
+    SUNLIT_BIRCH_VALLEY(0x7FC25B),
     ANCIENT_PINE_FOREST(0x2D6136),
+    SAVANNA_STEPPE(0xB39C49),
+    ARID_DESERT_DUNES(0xDEC378),
     KARST_HIGHLANDS(0x9EA39A),
     VOLCANIC_CALDERA(0x4A3A38),
     ALPINE_PEAKS(0xC9D2D9),

@@ -6,8 +6,7 @@ import com.entityexep.entitys_worldgen.core.macro.RockProvince;
 
 /**
  * Mutable reusable Single-Source-of-Truth column descriptor shared across
- * getBaseHeight, BiomeSource, fillFromNoise, buildSurface, and /ewg diagnostics.
- * Avoids allocating millions of objects during chunk generation.
+ * getBaseHeight, BiomeSource, fillFromNoise, buildSurface, caves, and /ewg diagnostics.
  */
 public final class SurfaceColumn {
 
@@ -23,9 +22,15 @@ public final class SurfaceColumn {
     public float moisture;
     public float continentalness;
     public float mountainBelt;
+    public float plateConvergence;
+    public float plateTransform;
     public float geothermalHeat;
     public float volcanicMask;
     public float crystalMask;
+    public float karstWeight;
+    public float graniteWeight;
+    public float sedimentaryWeight;
+    public float basaltWeight;
     public byte waterKind = HydroTileData.WATER_DRY;
     public RockProvince rockProvince = RockProvince.GRANITE_SHIELD;
     public BiomeId biome = BiomeId.TEMPERATE_MEADOW_VALLEY;

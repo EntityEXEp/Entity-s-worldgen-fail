@@ -2,6 +2,7 @@ package com.entityexep.entitys_worldgen.worldgen.biome;
 
 import com.entityexep.entitys_worldgen.core.biome.BiomeId;
 import com.entityexep.entitys_worldgen.core.macro.MacroSample;
+import com.entityexep.entitys_worldgen.core.macro.MacroTerrainSampler;
 import com.entityexep.entitys_worldgen.core.sampler.WorldTerrainSampler;
 import com.mojang.serialization.MapCodec;
 import com.mojang.serialization.codecs.RecordCodecBuilder;
@@ -15,8 +16,8 @@ import java.util.stream.Stream;
 
 /**
  * Custom quart-resolution BiomeSource driven by {@link WorldTerrainSampler}.
- * Phase 3 binds BiomeId values to configurable vanilla Biome holders via JSON codec
- * for immediate structure, mob, grass-color, and LOD compatibility.
+ * Maps BiomeId values to vanilla Biome holders via JSON codec for structure,
+ * mob, foliage/grass color, and Distant Horizons compatibility.
  */
 public final class EwgBiomeSource extends BiomeSource {
 
@@ -26,7 +27,10 @@ public final class EwgBiomeSource extends BiomeSource {
             Biome.CODEC.fieldOf("ocean_shelf").forGetter(s -> s.oceanShelf),
             Biome.CODEC.fieldOf("coral_reef_shallows").forGetter(s -> s.coralReefShallows),
             Biome.CODEC.fieldOf("temperate_meadow_valley").forGetter(s -> s.temperateMeadowValley),
+            Biome.CODEC.fieldOf("sunlit_birch_valley").forGetter(s -> s.sunlitBirchValley),
             Biome.CODEC.fieldOf("ancient_pine_forest").forGetter(s -> s.ancientPineForest),
+            Biome.CODEC.fieldOf("savanna_steppe").forGetter(s -> s.savannaSteppe),
+            Biome.CODEC.fieldOf("arid_desert_dunes").forGetter(s -> s.aridDesertDunes),
             Biome.CODEC.fieldOf("karst_highlands").forGetter(s -> s.karstHighlands),
             Biome.CODEC.fieldOf("volcanic_caldera").forGetter(s -> s.volcanicCaldera),
             Biome.CODEC.fieldOf("alpine_peaks").forGetter(s -> s.alpinePeaks),
@@ -34,12 +38,18 @@ public final class EwgBiomeSource extends BiomeSource {
             Biome.CODEC.fieldOf("prismatic_crystal_hollow").forGetter(s -> s.prismaticCrystalHollow)
     ).apply(instance, EwgBiomeSource::new));
 
+    private static final ThreadLocal<MacroTerrainSampler.Scratch> MACRO_SCRATCH =
+            ThreadLocal.withInitial(MacroTerrainSampler.Scratch::new);
+
     private final Holder<Biome> oceanTrench;
     private final Holder<Biome> deepOcean;
     private final Holder<Biome> oceanShelf;
     private final Holder<Biome> coralReefShallows;
     private final Holder<Biome> temperateMeadowValley;
+    private final Holder<Biome> sunlitBirchValley;
     private final Holder<Biome> ancientPineForest;
+    private final Holder<Biome> savannaSteppe;
+    private final Holder<Biome> aridDesertDunes;
     private final Holder<Biome> karstHighlands;
     private final Holder<Biome> volcanicCaldera;
     private final Holder<Biome> alpinePeaks;
@@ -55,7 +65,10 @@ public final class EwgBiomeSource extends BiomeSource {
             Holder<Biome> oceanShelf,
             Holder<Biome> coralReefShallows,
             Holder<Biome> temperateMeadowValley,
+            Holder<Biome> sunlitBirchValley,
             Holder<Biome> ancientPineForest,
+            Holder<Biome> savannaSteppe,
+            Holder<Biome> aridDesertDunes,
             Holder<Biome> karstHighlands,
             Holder<Biome> volcanicCaldera,
             Holder<Biome> alpinePeaks,
@@ -67,7 +80,10 @@ public final class EwgBiomeSource extends BiomeSource {
         this.oceanShelf = oceanShelf;
         this.coralReefShallows = coralReefShallows;
         this.temperateMeadowValley = temperateMeadowValley;
+        this.sunlitBirchValley = sunlitBirchValley;
         this.ancientPineForest = ancientPineForest;
+        this.savannaSteppe = savannaSteppe;
+        this.aridDesertDunes = aridDesertDunes;
         this.karstHighlands = karstHighlands;
         this.volcanicCaldera = volcanicCaldera;
         this.alpinePeaks = alpinePeaks;
@@ -75,9 +91,6 @@ public final class EwgBiomeSource extends BiomeSource {
         this.prismaticCrystalHollow = prismaticCrystalHollow;
     }
 
-    /**
-     * Attached from EwgChunkGenerator#createState once the real world seed is known.
-     */
     public void attachSampler(WorldTerrainSampler sampler) {
         this.sampler = sampler;
     }
@@ -95,7 +108,10 @@ public final class EwgBiomeSource extends BiomeSource {
                 oceanShelf,
                 coralReefShallows,
                 temperateMeadowValley,
+                sunlitBirchValley,
                 ancientPineForest,
+                savannaSteppe,
+                aridDesertDunes,
                 karstHighlands,
                 volcanicCaldera,
                 alpinePeaks,
@@ -112,7 +128,7 @@ public final class EwgBiomeSource extends BiomeSource {
         }
         int blockX = QuartPos.toBlock(quartX);
         int blockZ = QuartPos.toBlock(quartZ);
-        MacroSample sample = active.sampleMacro(blockX, blockZ);
+        MacroSample sample = active.sampleMacro(blockX, blockZ, MACRO_SCRATCH.get());
         return resolveHolder(sample.biome());
     }
 
@@ -123,7 +139,10 @@ public final class EwgBiomeSource extends BiomeSource {
             case OCEAN_SHELF -> oceanShelf;
             case CORAL_REEF_SHALLOWS -> coralReefShallows;
             case TEMPERATE_MEADOW_VALLEY -> temperateMeadowValley;
+            case SUNLIT_BIRCH_VALLEY -> sunlitBirchValley;
             case ANCIENT_PINE_FOREST -> ancientPineForest;
+            case SAVANNA_STEPPE -> savannaSteppe;
+            case ARID_DESERT_DUNES -> aridDesertDunes;
             case KARST_HIGHLANDS -> karstHighlands;
             case VOLCANIC_CALDERA -> volcanicCaldera;
             case ALPINE_PEAKS -> alpinePeaks;

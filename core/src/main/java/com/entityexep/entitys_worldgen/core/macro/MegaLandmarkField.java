@@ -9,8 +9,7 @@ import com.entityexep.entitys_worldgen.core.math.SimplexNoise.FractalSpec;
  * Places rare, unforgettable geological mega-anomalies evaluated BEFORE erosion and hydrology:
  * - Continental titan peaks (pyramidal alpine giants rising toward the world ceiling)
  * - Giant shield volcanoes with organic escarpments and summit calderas
- * - Abyssal ocean mega-trenches (Mariana-class deep marine chasms in open oceans)
- * All elevation and coast thresholds use smoothstep gates to eliminate sheer cutoff cliffs.
+ * - Abyssal ocean mega-trenches (capped depth keeps -256..511 abyssal crust thick for caves)
  */
 public final class MegaLandmarkField {
 
@@ -23,6 +22,7 @@ public final class MegaLandmarkField {
 
     private static final double CELL_SIZE_BLOCKS = 11500.0;
     private static final double SPAWN_CHANCE = 0.45;
+    private static final double MAX_TRENCH_REF_DEPTH = 185.0;
     private static final long KIND_SALT = 0x517CC1B727220A95L;
     private static final long ACTIVE_SALT = 0x9E3779B97F4A7C15L;
     private static final long OFFSET_Z_SALT = 0x7A4B2E19C3D5F681L;
@@ -49,7 +49,7 @@ public final class MegaLandmarkField {
         this.specFlutes = new FractalSpec(4, 1.0 / 520.0, 2.08, 0.50, 1.45);
         this.range = range;
         this.targetPeakAboveSea = (range.maxBlockY() - 10.0) - range.seaLevel();
-        this.targetTrenchDepth = range.seaLevel() - (range.minY() + 12.0);
+        this.targetTrenchDepth = Math.min(range.seaLevel() - (range.minY() + 12.0), MAX_TRENCH_REF_DEPTH);
     }
 
     /**
@@ -127,7 +127,7 @@ public final class MegaLandmarkField {
     ) {
         double radius = 1550.0;
         double warp = SimplexNoise.fbm2D(worldX, worldZ, seedWarp, specWarp) * 290.0;
-        double r = (rawDist + warp) / radius;
+        double r = Math.max(0.0, (rawDist + warp) / radius);
         if (r >= 1.0) {
             return 0.0;
         }
@@ -147,7 +147,7 @@ public final class MegaLandmarkField {
     ) {
         double radius = 2150.0;
         double warp = SimplexNoise.fbm2D(worldX, worldZ, seedWarp, specWarp) * 240.0;
-        double r = (rawDist + warp) / radius;
+        double r = Math.max(0.0, (rawDist + warp) / radius);
         if (r >= 1.0) {
             return 0.0;
         }
@@ -177,7 +177,6 @@ public final class MegaLandmarkField {
         double across = -ddx * sa + ddz * ca;
         double warp = SimplexNoise.fbm2D(worldX, worldZ, seedWarp, specWarp) * 260.0;
 
-        // Curved elongated chasm (~4200m long x ~900m wide).
         double bend = Math.sin(along / 1200.0) * 320.0;
         double normAlong = Math.abs(along) / 2100.0;
         double normAcross = Math.abs(across + bend + warp) / 480.0;

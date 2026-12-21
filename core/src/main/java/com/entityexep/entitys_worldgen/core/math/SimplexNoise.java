@@ -256,7 +256,7 @@ public final class SimplexNoise {
 
     /**
      * Properly normalized gradient-weighted eroded FBM (Quilez/Swiss style).
-     * Shifts octave weight toward lower frequencies on steep faces while preserving full [-1, 1] relief height.
+     * Accumulates octave derivatives in the common world orientation frame.
      */
     public static void erodedFbm2D(
             double x,
@@ -293,10 +293,13 @@ public final class SimplexNoise {
             long octaveSeed = SeededHash.deriveSeed(seed, 50L + o);
             sample2DGrad(px, pz, octaveSeed, tmp);
 
-            double wdx = freq * (cumCos * tmp.dx + cumSin * tmp.dz);
-            double wdz = freq * (-cumSin * tmp.dx + cumCos * tmp.dz);
-            dSumX += tmp.dx * GRAD_ACCUM_SCALE;
-            dSumZ += tmp.dz * GRAD_ACCUM_SCALE;
+            // Rotate each octave's gradient into the common world frame before damping/summing.
+            double dirX = cumCos * tmp.dx + cumSin * tmp.dz;
+            double dirZ = -cumSin * tmp.dx + cumCos * tmp.dz;
+            double wdx = freq * dirX;
+            double wdz = freq * dirZ;
+            dSumX += dirX * GRAD_ACCUM_SCALE;
+            dSumZ += dirZ * GRAD_ACCUM_SCALE;
             double gradSq = dSumX * dSumX + dSumZ * dSumZ;
             double weight = amp / (1.0 + slopeDamping * gradSq);
 
@@ -325,7 +328,7 @@ public final class SimplexNoise {
 
     /**
      * Properly normalized gradient-weighted ridged multifractal returning full [0, 1] range
-     * (preserving towering alpine peaks) together with world-space derivatives in {@code out}.
+     * with world-space derivatives accumulated in the common orientation frame.
      */
     public static void erodedRidged2D(
             double x,
@@ -371,8 +374,10 @@ public final class SimplexNoise {
 
             double localDx = tmp.dx * sign * dShapedDb;
             double localDz = tmp.dz * sign * dShapedDb;
-            dSumX += tmp.dx * GRAD_ACCUM_SCALE;
-            dSumZ += tmp.dz * GRAD_ACCUM_SCALE;
+            double rawDirX = cumCos * tmp.dx + cumSin * tmp.dz;
+            double rawDirZ = -cumSin * tmp.dx + cumCos * tmp.dz;
+            dSumX += rawDirX * GRAD_ACCUM_SCALE;
+            dSumZ += rawDirZ * GRAD_ACCUM_SCALE;
             double gradSq = dSumX * dSumX + dSumZ * dSumZ;
             double erodedAmp = amp / (1.0 + slopeDamping * gradSq);
             double totalW = erodedAmp * ridgeWeight;
@@ -383,7 +388,6 @@ public final class SimplexNoise {
             double wdz = freq * (-cumSin * localDx + cumCos * localDz);
             outDx += wdx * totalW;
             outDz += wdz * totalW;
-            // Normalize by erodedAmp (NOT raw amp) so peaks stay full-height while fine slopes smooth cleanly.
             weightNorm += erodedAmp;
 
             ridgeWeight = SeededHash.clamp01(rVal * 1.85);
