@@ -1,0 +1,9 @@
+{
+  "values": [
+    "entitys_worldgen:balanced_continents",
+    "entitys_worldgen:pure_realism",
+    "entitys_worldgen:archipelago",
+    "entitys_worldgen:alpine_extremes",
+    "entitys_worldgen:vanilla_height_lite"
+  ]
+}

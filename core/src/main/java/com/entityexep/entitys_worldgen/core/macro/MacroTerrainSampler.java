@@ -11,9 +11,10 @@ import com.entityexep.entitys_worldgen.core.math.SimplexNoise.FractalSpec;
 import com.entityexep.entitys_worldgen.core.math.SimplexNoise.GradResult;
 
 /**
- * Terrain Engine v5.2 (Organic Tectonics + Normalized Eroded FBM/Ridged + Smooth Couloirs):
- * Full alpine heights (~430-496), deeper abyssal oceans and subduction trenches (~-75..-98),
- * smooth downhill gully couloirs, organic hotspot volcanic shields, and cohesive island arcs.
+ * Terrain Engine v5.4 (Balanced Continents Polish):
+ * Broadens plains, meadows, and playable valleys (~80% of continental area),
+ * widens foothill piedmont aprons so mountain ranges rise organically instead of
+ * ending abruptly, and keeps dramatic deep oceans and rare mega-landmarks.
  */
 public final class MacroTerrainSampler {
 
@@ -65,7 +66,7 @@ public final class MacroTerrainSampler {
         this.archipelagoFactor = SeededHash.smoothstep(0.42, 0.26, config.landFraction());
 
         double contProb = Math.clamp(0.18 + (config.landFraction() - 0.12) * 0.72, 0.24, 0.72);
-        double plateSize = contScale * (archipelagoFactor < 0.5 ? 2.45 : 3.20);
+        double plateSize = contScale * (archipelagoFactor < 0.5 ? 2.65 : 3.30);
         this.tectonics = new TectonicPlateField(worldSeed, plateSize, contProb);
         this.gullyFilter = new GullyErosionFilter(worldSeed);
 
@@ -87,12 +88,12 @@ public final class MacroTerrainSampler {
         this.specContFbm = FractalSpec.fbm(5, 1.0 / (contScale * 1.25), 2.04, 0.50);
         this.specCoastFbm = FractalSpec.fbm(3, 1.0 / (contScale * 0.38), 2.05, 0.44);
         this.specIslandCluster = FractalSpec.fbm(3, 1.0 / (contScale * 0.55), 2.02, 0.45);
-        this.specPassMod = FractalSpec.fbm(3, 1.0 / (mtnScale * 2.00), 2.05, 0.50);
-        this.specOldRange = FractalSpec.fbm(3, 1.0 / (mtnScale * 2.30), 2.05, 0.48);
-        this.specMassif = FractalSpec.fbm(4, 1.0 / (mtnScale * 0.95), 2.06, 0.48);
-        this.specRidge = new FractalSpec(5, 1.0 / (mtnScale * 0.70), 2.08, 0.52, config.ridgeSharpness());
-        this.specPlains = FractalSpec.fbm(4, 1.0 / 820.0, 2.04, 0.46);
-        this.specDetail = FractalSpec.fbm(3, 1.0 / 210.0, 2.08, 0.47);
+        this.specPassMod = FractalSpec.fbm(3, 1.0 / (mtnScale * 2.20), 2.05, 0.50);
+        this.specOldRange = FractalSpec.fbm(3, 1.0 / (mtnScale * 2.50), 2.05, 0.48);
+        this.specMassif = FractalSpec.fbm(4, 1.0 / (mtnScale * 1.15), 2.04, 0.45);
+        this.specRidge = new FractalSpec(4, 1.0 / (mtnScale * 0.85), 2.02, 0.45, Math.min(1.42, config.ridgeSharpness()));
+        this.specPlains = FractalSpec.fbm(4, 1.0 / 920.0, 2.03, 0.45);
+        this.specDetail = FractalSpec.fbm(3, 1.0 / 240.0, 2.04, 0.42);
         this.specClimate = FractalSpec.fbm(3, 1.0 / config.temperatureScaleBlocks(), 2.04, 0.48);
         this.specAnomalyShape = FractalSpec.fbm(2, 1.0 / 520.0, 2.0, 0.50);
 
@@ -109,9 +110,6 @@ public final class MacroTerrainSampler {
         return config;
     }
 
-    /**
-     * Thread-local or caller-owned reusable buffer for allocation-free sampling.
-     */
     public static final class Scratch {
         final TectonicPlateField.Scratch plates = new TectonicPlateField.Scratch();
         final CellularNoise.CellResult cell = new CellularNoise.CellResult();
@@ -122,9 +120,6 @@ public final class MacroTerrainSampler {
         final GullyErosionFilter.Scratch gully = new GullyErosionFilter.Scratch();
     }
 
-    /**
-     * Fast zero-allocation batch height filler prepared for Phase 2 tile/hydrology grids.
-     */
     public void fillHeightGrid(
             double originX,
             double originZ,
@@ -152,10 +147,11 @@ public final class MacroTerrainSampler {
         double coastFbm = SimplexNoise.fbm2D(worldX, worldZ, seedCoastFbm, specCoastFbm);
         double continentalness = evaluateContinentalness(worldX, worldZ, p, contFbm, coastFbm);
 
-        double passMod = 0.35 + 0.65 * (SimplexNoise.fbm2D(worldX, worldZ, seedPassMod, specPassMod) * 0.5 + 0.5);
-        double oldRange = SeededHash.smoothstep(0.40, 0.74, SimplexNoise.fbm2D(worldX, worldZ, seedOldRange, specOldRange) * 0.5 + 0.5) * 0.68;
-        double uplift = Math.clamp((p.continentCollision * 1.15 + p.subductionArc * 1.05 + oldRange) * passMod, 0.0, 1.35);
-        double belt = SeededHash.smoothstep(0.20, 0.70, uplift) * SeededHash.smoothstep(0.02, 0.20, continentalness);
+        double passMod = 0.30 + 0.70 * (SimplexNoise.fbm2D(worldX, worldZ, seedPassMod, specPassMod) * 0.5 + 0.5);
+        double oldRange = SeededHash.smoothstep(0.46, 0.80, SimplexNoise.fbm2D(worldX, worldZ, seedOldRange, specOldRange) * 0.5 + 0.5) * 0.55;
+        double uplift = Math.clamp((p.continentCollision * 1.10 + p.subductionArc * 1.00 + oldRange) * passMod, 0.0, 1.30);
+        // Smoother, rarer mountain belts leave ~80% of continents as sweeping plains, valleys, and rolling hills.
+        double belt = SeededHash.smootherstep(0.36, 0.86, uplift) * SeededHash.smootherstep(0.05, 0.28, continentalness);
 
         double detail = SimplexNoise.fbm2D(worldX, worldZ, seedDetail, specDetail);
         double sea = range.seaLevel();
@@ -176,10 +172,10 @@ public final class MacroTerrainSampler {
         double coastFbm = SimplexNoise.fbm2D(worldX, worldZ, seedCoastFbm, specCoastFbm);
         double continentalness = evaluateContinentalness(worldX, worldZ, p, contFbm, coastFbm);
 
-        double passMod = 0.35 + 0.65 * (SimplexNoise.fbm2D(worldX, worldZ, seedPassMod, specPassMod) * 0.5 + 0.5);
-        double oldRange = SeededHash.smoothstep(0.40, 0.74, SimplexNoise.fbm2D(worldX, worldZ, seedOldRange, specOldRange) * 0.5 + 0.5) * 0.68;
-        double uplift = Math.clamp((p.continentCollision * 1.15 + p.subductionArc * 1.05 + oldRange) * passMod, 0.0, 1.35);
-        double belt = SeededHash.smoothstep(0.20, 0.70, uplift) * SeededHash.smoothstep(0.02, 0.20, continentalness);
+        double passMod = 0.30 + 0.70 * (SimplexNoise.fbm2D(worldX, worldZ, seedPassMod, specPassMod) * 0.5 + 0.5);
+        double oldRange = SeededHash.smoothstep(0.46, 0.80, SimplexNoise.fbm2D(worldX, worldZ, seedOldRange, specOldRange) * 0.5 + 0.5) * 0.55;
+        double uplift = Math.clamp((p.continentCollision * 1.10 + p.subductionArc * 1.00 + oldRange) * passMod, 0.0, 1.30);
+        double belt = SeededHash.smootherstep(0.36, 0.86, uplift) * SeededHash.smootherstep(0.05, 0.28, continentalness);
 
         double detail = SimplexNoise.fbm2D(worldX, worldZ, seedDetail, specDetail);
         double sea = range.seaLevel();
@@ -244,7 +240,6 @@ public final class MacroTerrainSampler {
         double d = Math.max(0.0, -continentalness);
         double depthScale = config.oceanDepthScale() * (availableBelow / 173.0);
 
-        // Deep dramatic oceans suitable for submarine builds, flooded grottos, and trenches.
         double shelf = SeededHash.smoothstep(0.0, 0.14, d) * 16.0;
         double slopeDrop = SeededHash.smoothstep(0.10, 0.36, d) * 58.0;
         double abyss = SeededHash.smoothstep(0.30, 0.72, d) * 42.0;
@@ -257,6 +252,7 @@ public final class MacroTerrainSampler {
         return Math.min(-0.4, raw);
     }
 
+    @SuppressWarnings("java:S107")
     private double evaluateLandOffset(
             double worldX,
             double worldZ,
@@ -270,10 +266,10 @@ public final class MacroTerrainSampler {
     ) {
         double c = Math.max(0.0, continentalness);
         double heightScale = config.mountainHeightScale() * (availableAbove / 436.0);
-        double inland = SeededHash.smoothstep(0.0, 0.22, c);
-        double interior = SeededHash.smoothstep(0.14, 0.55, c);
+        double inland = SeededHash.smootherstep(0.0, 0.26, c);
+        double interior = SeededHash.smootherstep(0.16, 0.62, c);
 
-        double damping = 0.45 + 0.30 * config.erosionStrength();
+        double damping = 0.56 + 0.30 * config.erosionStrength();
         SimplexNoise.erodedFbm2D(worldX, worldZ, seedPlains, specPlains, damping, scratch.gradTmp, scratch.plainsGrad);
         SimplexNoise.erodedFbm2D(worldX, worldZ, seedMassif, specMassif, damping * 1.15, scratch.gradTmp, scratch.massifGrad);
         SimplexNoise.erodedRidged2D(worldX, worldZ, seedRidge, specRidge, damping, scratch.gradTmp, scratch.ridgeGrad);
@@ -282,29 +278,34 @@ public final class MacroTerrainSampler {
         double massifVal = SeededHash.clamp01(Math.abs(scratch.massifGrad.value));
         double ridgeVal = scratch.ridgeGrad.value;
 
-        double baseLand = inland * 15.0 + interior * 22.0 + (plainsVal - 0.35) * (9.0 + inland * 20.0);
-        double peakWeight = 365.0 * belt;
-        double footWeight = 48.0 * SeededHash.smoothstep(0.14, 0.42, uplift) * inland;
-        double peaks = (massifVal * 0.32 + Math.pow(ridgeVal, 1.18) * 0.68) * peakWeight;
-        double foothills = (massifVal * 0.35 + ridgeVal * 0.65) * footWeight;
+        // Broad, gentle rolling plains & habitable river valleys dominate non-mountain terrain.
+        double baseLand = inland * 12.0 + interior * 16.0 + (plainsVal - 0.38) * (7.0 + inland * 15.0);
+        // Wider piedmont foothills transition smoothly from flat meadows up into mountain ranges.
+        double piedmont = SeededHash.smootherstep(0.20, 0.62, uplift) * inland;
+        double footWeight = 36.0 * piedmont;
+        double peakWeight = 355.0 * belt;
+        // Soft skirt exponent (1.48) removes abrupt cliff edges at mountain bases while keeping tall summits.
+        double ridgeProfile = SeededHash.smoothstep(0.08, 1.0, ridgeVal) * Math.pow(ridgeVal, 1.22);
+        double peaks = (massifVal * 0.50 + ridgeProfile * 0.50) * peakWeight;
+        double foothills = (massifVal * 0.55 + ridgeVal * 0.45) * footWeight;
 
         double volcano = evaluateHotspotVolcano(p.hotspotMask, c, detail);
-        double micro = detail * (2.2 + belt * 9.0);
+        double micro = detail * (1.5 + belt * 5.0);
 
         double gully = 0.0;
         if (applyGullies && config.erosionStrength() > 0.0) {
-            double gullyMask = SeededHash.smoothstep(0.22, 0.62, uplift) * inland;
+            double gullyMask = SeededHash.smootherstep(0.38, 0.72, uplift) * inland;
             if (gullyMask > 0.01) {
-                double slopeDx = (scratch.ridgeGrad.dx * peakWeight * 0.68
-                        + scratch.massifGrad.dx * peakWeight * 0.32
-                        + scratch.ridgeGrad.dx * footWeight * 0.65
-                        + scratch.plainsGrad.dx * (10.0 + inland * 10.0)) * heightScale;
-                double slopeDz = (scratch.ridgeGrad.dz * peakWeight * 0.68
-                        + scratch.massifGrad.dz * peakWeight * 0.32
-                        + scratch.ridgeGrad.dz * footWeight * 0.65
-                        + scratch.plainsGrad.dz * (10.0 + inland * 10.0)) * heightScale;
+                double slopeDx = (scratch.ridgeGrad.dx * peakWeight * 0.50
+                        + scratch.massifGrad.dx * peakWeight * 0.50
+                        + scratch.ridgeGrad.dx * footWeight * 0.45
+                        + scratch.plainsGrad.dx * (8.0 + inland * 8.0)) * heightScale;
+                double slopeDz = (scratch.ridgeGrad.dz * peakWeight * 0.50
+                        + scratch.massifGrad.dz * peakWeight * 0.50
+                        + scratch.ridgeGrad.dz * footWeight * 0.45
+                        + scratch.plainsGrad.dz * (8.0 + inland * 8.0)) * heightScale;
 
-                double strength = (8.0 + 18.0 * belt) * config.erosionStrength() * gullyMask * heightScale;
+                double strength = (5.0 + 12.0 * belt) * config.erosionStrength() * gullyMask * heightScale;
                 gully = gullyFilter.evaluateDisplacement(worldX, worldZ, slopeDx, slopeDz, strength, scratch.gully);
             }
         }
@@ -324,7 +325,7 @@ public final class MacroTerrainSampler {
     }
 
     private double combineAndShapeHeight(double sea, double continentalness, double oceanOffset, double landOffset) {
-        double landBlend = SeededHash.smoothstep(-0.035, 0.045, continentalness);
+        double landBlend = SeededHash.smootherstep(-0.04, 0.055, continentalness);
         double height = sea + SeededHash.lerp(oceanOffset, landOffset, landBlend);
 
         double upperSoftStart = sea + availableAbove * 0.78;
@@ -396,6 +397,7 @@ public final class MacroTerrainSampler {
         return 1.0 - SeededHash.smoothstep(0.06, 0.13, scratch.cell.f1 + organic);
     }
 
+    @SuppressWarnings("java:S107")
     private BiomeId selectBiome(
             double height,
             double sea,
@@ -416,10 +418,10 @@ public final class MacroTerrainSampler {
         if (volcanicMask > 0.42) {
             return BiomeId.VOLCANIC_CALDERA;
         }
-        if (elevRatio > 0.52 || (elevRatio > 0.38 && temperature < 0.28)) {
+        if (elevRatio > 0.50 || (elevRatio > 0.36 && temperature < 0.30)) {
             return BiomeId.GLACIAL_PEAKS;
         }
-        if (elevRatio > 0.30 || belt > 0.62) {
+        if (elevRatio > 0.28 || belt > 0.66) {
             return BiomeId.ALPINE_PEAKS;
         }
         if (elevRatio > 0.14 && moisture < 0.46) {

@@ -1,0 +1,9 @@
+{
+  "generator.entitys_worldgen.balanced_continents": "EWG: Balanced Continents",
+  "generator.entitys_worldgen.pure_realism": "EWG: Pure Realism",
+  "generator.entitys_worldgen.archipelago": "EWG: Archipelago",
+  "generator.entitys_worldgen.alpine_extremes": "EWG: Alpine Extremes",
+  "generator.entitys_worldgen.vanilla_height_lite": "EWG: Vanilla Height Lite",
+  "command.entitys_worldgen.not_ewg_world": "This dimension is not using an Entity's Worldgen generator.",
+  "command.entitys_worldgen.not_initialized": "The Entity's Worldgen terrain sampler is not initialized yet."
+}

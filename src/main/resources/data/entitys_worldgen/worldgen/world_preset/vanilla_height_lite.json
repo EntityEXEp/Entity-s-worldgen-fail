@@ -1,0 +1,47 @@
+{
+  "dimensions": {
+    "minecraft:overworld": {
+      "type": "entitys_worldgen:overworld_vanilla_lite",
+      "generator": {
+        "type": "entitys_worldgen:overworld",
+        "preset_id": "vanilla_height_lite",
+        "cache_budget_mb": 128,
+        "biome_source": {
+          "type": "entitys_worldgen:overworld",
+          "ocean_trench": "minecraft:deep_cold_ocean",
+          "deep_ocean": "minecraft:deep_ocean",
+          "ocean_shelf": "minecraft:ocean",
+          "coral_reef_shallows": "minecraft:warm_ocean",
+          "temperate_meadow_valley": "minecraft:meadow",
+          "ancient_pine_forest": "minecraft:old_growth_pine_taiga",
+          "karst_highlands": "minecraft:stony_peaks",
+          "volcanic_caldera": "minecraft:windswept_gravelly_hills",
+          "alpine_peaks": "minecraft:jagged_peaks",
+          "glacial_peaks": "minecraft:frozen_peaks",
+          "prismatic_crystal_hollow": "minecraft:cherry_grove"
+        }
+      }
+    },
+    "minecraft:the_nether": {
+      "type": "minecraft:the_nether",
+      "generator": {
+        "type": "minecraft:noise",
+        "biome_source": {
+          "type": "minecraft:multi_noise",
+          "preset": "minecraft:nether"
+        },
+        "settings": "minecraft:nether"
+      }
+    },
+    "minecraft:the_end": {
+      "type": "minecraft:the_end",
+      "generator": {
+        "type": "minecraft:noise",
+        "biome_source": {
+          "type": "minecraft:the_end"
+        },
+        "settings": "minecraft:end"
+      }
+    }
+  }
+}
